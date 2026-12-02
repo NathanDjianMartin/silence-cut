@@ -216,7 +216,9 @@ func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, model: String,
         voix A = la voix qui parle le plus, voix B = l'autre, avec le niveau en dB et la hauteur en Hz. Derrière la caméra, \
         la voix du caméraman a souvent un niveau et une hauteur différents de la personne filmée. Ces mesures sont des indices \
         imparfaits : décide surtout avec le sens (qui pose la question, qui répond, qui parle de « tes vidéos », « ton agence »), \
-        et s'il n'y a qu'une seule personne qui parle, ne marque personne. Donne sous "camera" les ids des segments dits par \
+        et s'il n'y a qu'une seule personne qui parle, ne marque personne. Une phrase qui continue ou conclut le propos \
+        de la personne filmée (une fin de phrase, « voilà pour le premier point ») reste à elle, même si la mesure dit voix B. \
+        En cas de doute, ne marque pas : couper la personne filmée est bien pire que laisser une phrase du caméraman. Donne sous "camera" les ids des segments dits par \
         le caméraman. Si un segment mélange les deux voix, donne sous "camera_mots" [[id, index du mot], ...] les mots du \
         caméraman et ne mets pas ce segment dans "camera".
 
@@ -258,7 +260,9 @@ func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, model: String,
     voix A = la voix qui parle le plus, voix B = l'autre, avec le niveau en dB et la hauteur en Hz. Derrière la caméra, \
     la voix du caméraman a souvent un niveau et une hauteur différents de la personne filmée. Ces mesures sont des indices \
     imparfaits : décide surtout avec le sens (qui pose la question, qui répond, qui parle de « tes vidéos », « ton agence »), \
-    et s'il n'y a qu'une seule personne qui parle, ne marque personne. Donne sous "camera" les ids des segments dits par \
+    et s'il n'y a qu'une seule personne qui parle, ne marque personne. Une phrase qui continue ou conclut le propos \
+    de la personne filmée (une fin de phrase, « voilà pour le premier point ») reste à elle, même si la mesure dit voix B. \
+    En cas de doute, ne marque pas : couper la personne filmée est bien pire que laisser une phrase du caméraman. Donne sous "camera" les ids des segments dits par \
     le caméraman. Si un segment mélange les deux voix, donne sous "camera_mots" [[id, index du mot], ...] les mots du \
     caméraman et ne mets pas ce segment dans "camera".
     Réponds uniquement par un objet JSON : {"keep":[ids dans l'ordre final],"hesitations":[[id,index],...],"camera":[ids],\

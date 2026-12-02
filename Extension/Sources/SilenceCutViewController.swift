@@ -17,8 +17,8 @@ final class PanelModel: ObservableObject {
     @Published var status = ""
     @Published var busy = false
     @Published var progress = 0.0
-    @Published var mode = EditMode.silences
     @Published var targetSeconds = 60.0
+    @Published var autoTarget: Double?        // target the current "auto" result was built for
     /// Model alias passed to `claude --model` (the subscription's quota is used, no API key).
     @Published var model = UserDefaults.standard.string(forKey: "claudeModel") ?? "sonnet" {
         didSet { UserDefaults.standard.set(model, forKey: "claudeModel") }
@@ -26,12 +26,23 @@ final class PanelModel: ObservableObject {
     @Published var bridgeOK: Bool?            // nil = not checked yet
     @Published var phrases: [Phrase]?
     @Published var auto: AutoResult?          // "Montage auto" tab
-    @Published var useTarget = true
+    /// "Durée cible": Claude picks and reorders phrases to reach a length (Montage auto). Needs the AI.
+    @Published var useTarget = false {
+        didSet {
+            guard scriptedAI, profile != nil, !busy else { return }
+            if useTarget, auto == nil { generate(scripted: false) }
+            else if !useTarget, scripted == nil { generate(scripted: true) }
+        }
+    }
+    var mode: EditMode { useTarget && scriptedAI ? .auto : .silences }
     /// "IA" option of the Silences tab: on by default, so a dropped clip gets its silences cut, then its bad takes removed.
     @Published var scriptedAI = UserDefaults.standard.object(forKey: "scriptedAI") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(scriptedAI, forKey: "scriptedAI")
-            if scriptedAI, scripted == nil, profile != nil, !busy { generate(scripted: true) }
+            if scriptedAI, profile != nil, !busy {
+                if mode == .auto, auto == nil { generate(scripted: false) }
+                else if mode == .silences, scripted == nil { generate(scripted: true) }
+            }
         }
     }
     @Published var scripted: AutoResult?
@@ -59,12 +70,22 @@ final class PanelModel: ObservableObject {
         }
     }
 
-    var hostInfo: String {
-        guard let host = ProExtensionHostSingleton() as? FCPXHost else { return "" }
-        var s = "\(host.name) \(host.versionString)"
-        if let seq = host.timeline?.activeSequence { s += " · \(seq.name)" }
-        return s
+    /// Seconds removed by each step, for the option rows. nil while the step has no result.
+    var removedBySilences: Double? { profile.flatMap { p in plan.map { p.duration - $0.keptSeconds } } }
+    var removedByTakes: Double? {
+        guard let scripted, let profile, let plan else { return nil }
+        let both = silenceCutScripted(scripted.ids(cuttingCamera: false), scripted.phrases(cuttingCamera: false), profile, settings)
+        return max(plan.keptSeconds - both.keptSeconds, 0)
     }
+    var removedByCamera: Double? {
+        guard let scripted, let profile else { return nil }
+        let both = silenceCutScripted(scripted.ids(cuttingCamera: false), scripted.phrases(cuttingCamera: false), profile, settings)
+        let cut = silenceCutScripted(scripted.ids(cuttingCamera: true), scripted.phrases(cuttingCamera: true), profile, settings)
+        return max(both.keptSeconds - cut.keptSeconds, 0)
+    }
+
+    /// The AI result the preview shows.
+    var shownResult: AutoResult? { mode == .auto ? auto : (scriptedAI ? scripted : nil) }
 
     func choose() {
         let panel = NSOpenPanel()
@@ -147,7 +168,7 @@ final class PanelModel: ObservableObject {
             }
             busy = false
             // Silences are shown at once; the AI then removes the bad takes on its own.
-            if profile != nil, mode == .silences, scriptedAI { generate(scripted: true) }
+            if profile != nil, scriptedAI { generate(scripted: mode == .silences) }
         }
     }
 
@@ -228,7 +249,7 @@ final class PanelModel: ObservableObject {
                 progress = 0.9
                 let result = try await buildAutoEdit(phrases: phrases!, profile: profile, target: target,
                                                      model: model, maxPause: maxPause)
-                if isScripted { scripted = result } else { auto = result }
+                if isScripted { scripted = result } else { auto = result; autoTarget = target }
                 progress = 1
                 status = ""
             } catch {
@@ -326,74 +347,202 @@ struct DragSource: NSViewRepresentable {
     }
 }
 
+/// Root view: header, then the clip, the cuts to make, the result and the export, in reading order.
 struct PanelView: View {
     @ObservedObject var model: PanelModel
     @State private var targeted = false
+    @State private var showDetail = false
+    @State private var showSilenceSettings = false
 
     var body: some View {
-        Form {
-            Section {
-                VStack(spacing: 6) {
-                    Image(systemName: "waveform.badge.plus").font(.title)
-                    Text(model.file?.lastPathComponent ?? "Glissez un clip depuis Final Cut Pro")
-                        .lineLimit(1).truncationMode(.middle)
-                    Button("ou choisir un fichier…") { model.choose() }.buttonStyle(.link)
+        VStack(spacing: 0) {
+            header
+            Form {
+                clipSection
+                if let profile = model.profile {
+                    cutsSection(profile)
+                    resultSection(profile)
+                    exportSection(profile)
                 }
-                .frame(maxWidth: .infinity, minHeight: 80)
+            }
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(minWidth: 320, minHeight: 460)
+        .onDrop(of: [.item], isTargeted: $targeted) { model.handleDrop($0) }
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Image(nsImage: Logo.image(size: 26, tile: true)).resizable().frame(width: 26, height: 26)
+            Text("SilenceCut").font(.headline)
+            Spacer()
+            Button { model.showSettings.toggle() } label: {
+                Image(systemName: model.bridgeOK == false ? "exclamationmark.triangle" : "gearshape")
+                    .foregroundStyle(model.bridgeOK == false ? .orange : .secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Réglages")
+            .popover(isPresented: $model.showSettings, arrowEdge: .bottom) { SettingsView(model: model) }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 2)
+    }
+
+    // MARK: Clip
+
+    @ViewBuilder private var clipSection: some View {
+        Section {
+            if let file = model.file {
+                HStack {
+                    Image(systemName: "film").foregroundStyle(.secondary)
+                    Text(file.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button("Changer") { model.choose() }.buttonStyle(.link)
+                }
+            } else {
+                VStack(spacing: 6) {
+                    Image(systemName: "arrow.down.doc").font(.title2)
+                    Text("Glissez un clip ici")
+                    Button("ou choisir un fichier") { model.choose() }.buttonStyle(.link)
+                }
+                .frame(maxWidth: .infinity, minHeight: 90)
                 .foregroundStyle(targeted ? Color.accentColor : .secondary)
                 .background(RoundedRectangle(cornerRadius: 8)
                     .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [5]))
                     .foregroundStyle(targeted ? Color.accentColor : .secondary.opacity(0.5)))
-                .onDrop(of: [.item], isTargeted: $targeted) { model.handleDrop($0) }
-                if model.busy { ProgressView(value: model.progress) }
-                if !model.status.isEmpty { Text(model.status).font(.callout).foregroundStyle(.secondary) }
             }
-
-            if let profile = model.profile, let plan = model.plan {
-                Section {
-                    Picker("", selection: $model.mode) {
-                        ForEach(EditMode.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                }
-
-                if model.mode == .auto {
-                    autoSections(profile)
-                } else {
-                    silenceSections(profile, plan)
-                }
-
-                if let active = model.activePlan {
-                    Section {
-                        Label("Glisser les clips vers la timeline", systemImage: "arrow.down.to.line")
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.2)))
-                            .overlay(DragSource(title: "\(profile.name) · \(active.segments.filter { !$0.silent }.count) clips") {
-                                model.activePlan.map { clipsXML(profile, $0) } ?? ""
-                            })
-                        Label("Glisser en un seul bloc (compound clip)", systemImage: "square.stack.3d.up")
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.2)))
-                            .overlay(DragSource(title: "\(profile.name) · compound") {
-                                model.activePlan.map { compoundXML(profile, $0) } ?? ""
-                            })
-                        Button("Importer comme nouveau projet") { model.importIntoFinalCut() }
-                    }
-                }
+            if model.busy {
+                ProgressView(value: model.progress) { Text(model.status).font(.caption).foregroundStyle(.secondary) }
+            } else if !model.status.isEmpty {
+                Text(model.status).font(.caption).foregroundStyle(.secondary)
             }
-            Text(model.hostInfo).font(.caption).foregroundStyle(.tertiary)
         }
-        .formStyle(.grouped)
-        .frame(minWidth: 320, minHeight: 460)
-        .overlay(alignment: .topTrailing) {
-            Button { model.showSettings.toggle() } label: {
-                Image(systemName: model.bridgeOK == false ? "gearshape.trianglebadge.exclamationmark" : "gearshape")
+    }
+
+    // MARK: Cuts
+
+    private func seconds(_ s: Double?) -> String { s.map { String(format: "−%.0f s", $0) } ?? "" }
+
+    private func row(_ title: String, _ removed: String) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(removed).monospacedDigit().foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private func cutsSection(_ profile: AudioProfile) -> some View {
+        Section("Coupes") {
+            row("Silences", seconds(model.removedBySilences))
+            Toggle(isOn: $model.scriptedAI) {
+                row("Prises ratées et répétitions", model.mode == .silences ? seconds(model.removedByTakes) : "")
             }
-            .buttonStyle(.borderless)
-            .padding(10)
-            .help("Réglages")
-            .popover(isPresented: $model.showSettings, arrowEdge: .bottom) { SettingsView(model: model) }
+            Toggle(isOn: $model.cutCamera) {
+                row("Caméraman", model.mode == .silences && model.cutCamera ? seconds(model.removedByCamera) : "")
+            }
+            .disabled(!model.scriptedAI)
+            Toggle("Durée cible", isOn: $model.useTarget).disabled(!model.scriptedAI)
+            if model.mode == .auto {
+                LabeledContent(clock(model.targetSeconds)) {
+                    Slider(value: $model.targetSeconds, in: 10 ... max(30, profile.duration), step: 5)
+                }
+                if model.auto != nil, model.autoTarget != model.targetSeconds, !model.busy {
+                    Button("Refaire le montage à \(clock(model.targetSeconds))") { model.generate(scripted: false) }
+                }
+            }
+            DisclosureGroup("Réglages des silences", isExpanded: $showSilenceSettings) {
+                LabeledContent("Seuil") {
+                    Slider(value: $model.settings.thresholdDB, in: -70 ... -10, step: 1)
+                    Text("\(Int(model.settings.thresholdDB)) dB").monospacedDigit().frame(width: 48, alignment: .trailing)
+                }
+                LabeledContent("Silence min.") {
+                    Slider(value: $model.settings.minDuration, in: 0.1 ... 3, step: 0.05)
+                    Text(String(format: "%.2f s", model.settings.minDuration)).monospacedDigit().frame(width: 48, alignment: .trailing)
+                }
+                LabeledContent("Marge") {
+                    Slider(value: $model.settings.padding, in: 0 ... 0.5, step: 0.01)
+                    Text(String(format: "%.2f s", model.settings.padding)).monospacedDigit().frame(width: 48, alignment: .trailing)
+                }
+            }
+        }
+    }
+
+    // MARK: Result
+
+    @ViewBuilder private func resultSection(_ profile: AudioProfile) -> some View {
+        if let plan = model.activePlan {
+            Section("Résultat") {
+                CutStrip(profile: profile, plan: plan)
+                HStack(alignment: .firstTextBaseline) {
+                    Text("\(clock(profile.duration)) → \(clock(plan.keptSeconds))").font(.title3.monospacedDigit())
+                    Spacer()
+                    Text("\(plan.segments.filter { !$0.silent }.count) clips").foregroundStyle(.secondary)
+                }
+                if let r = model.shownResult {
+                    DisclosureGroup("Ce qui est retiré", isExpanded: $showDetail) { removedList(r) }
+                    Button("Relancer Claude") { model.generate(scripted: model.mode == .silences) }
+                        .buttonStyle(.link).disabled(model.busy)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func removedList(_ r: AutoResult) -> some View {
+        let cut = model.mode == .auto || model.cutCamera
+        let takes = r.phrases.filter { !r.ids.contains($0.id) && !r.camera.contains($0.id) }
+        let camera = r.phrases.filter { r.camera.contains($0.id) || !$0.cameraWords.isEmpty }
+        if takes.isEmpty && (camera.isEmpty || !cut) {
+            Text("Rien d'autre que les silences.").font(.caption).foregroundStyle(.secondary)
+        }
+        ForEach(takes, id: \.id) { p in removedLine(p.text, p.start, tag: "Prise") }
+        if cut {
+            ForEach(camera, id: \.id) { p in
+                let words = r.camera.contains(p.id) ? p.text
+                    : p.cameraWords.sorted().filter { $0 < p.words.count }.map { p.words[$0].text }.joined(separator: " ")
+                removedLine(words, p.start, tag: "Caméra")
+            }
+        }
+    }
+
+    private func removedLine(_ text: String, _ start: Double, tag: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Text(clock(start)).monospacedDigit().foregroundStyle(.tertiary)
+            Text(text).strikethrough().lineLimit(2)
+            Spacer(minLength: 4)
+            Text(tag).foregroundStyle(.tertiary)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+
+    // MARK: Export
+
+    @ViewBuilder private func exportSection(_ profile: AudioProfile) -> some View {
+        if let active = model.activePlan {
+            Section {
+                Label("Glisser dans la timeline", systemImage: "arrow.down.to.line")
+                    .font(.body.weight(.medium))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.22)))
+                    .overlay(DragSource(title: "\(profile.name) · \(active.segments.filter { !$0.silent }.count) clips") {
+                        model.activePlan.map { clipsXML(profile, $0) } ?? ""
+                    })
+                HStack {
+                    Label("En un seul bloc", systemImage: "square.stack.3d.up")
+                        .font(.caption)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.15)))
+                        .overlay(DragSource(title: "\(profile.name) · bloc") {
+                            model.activePlan.map { compoundXML(profile, $0) } ?? ""
+                        })
+                        .help("Glisser comme un seul clip composé")
+                    Spacer()
+                    Button("Nouveau projet") { model.importIntoFinalCut() }.buttonStyle(.link).font(.caption)
+                }
+            }
         }
     }
 }
@@ -422,159 +571,6 @@ struct SettingsView: View {
         .font(.caption)
         .padding(14)
         .frame(width: 290)
-    }
-}
-
-extension PanelView {
-    @ViewBuilder
-    func silenceSections(_ profile: AudioProfile, _ plan: CutPlan) -> some View {
-        Section {
-            Toggle("IA : retirer doublons et prises ratées", isOn: $model.scriptedAI)
-            if model.scriptedAI {
-                Text("Coupe les silences, puis Claude retire les répétitions et les prises ratées. Garde l'ordre et tout le reste.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Toggle("Couper le caméraman", isOn: $model.cutCamera)
-                Button(model.scripted == nil ? "Analyser avec l'IA" : "Relancer l'IA") { model.generate(scripted: true) }
-                    .disabled(model.busy)
-                    .keyboardShortcut(.defaultAction)
-            }
-        }
-
-        Section("Réglages des silences") { silenceSliders() }
-
-        if model.scriptedAI, let scripted = model.scripted {
-            aiPreview(scripted, profile, target: nil, plan: model.scriptedPlan)
-        } else {
-            plainSilenceSections(profile, plan)
-        }
-    }
-
-    @ViewBuilder
-    func silenceSliders() -> some View {
-        LabeledContent("Seuil : \(Int(model.settings.thresholdDB)) dB") {
-            Slider(value: $model.settings.thresholdDB, in: -70 ... -10, step: 1)
-        }
-        LabeledContent(String(format: "Silence min. : %.2f s", model.settings.minDuration)) {
-            Slider(value: $model.settings.minDuration, in: 0.1 ... 3, step: 0.05)
-        }
-        LabeledContent(String(format: "Marge : %.2f s", model.settings.padding)) {
-            Slider(value: $model.settings.padding, in: 0 ... 0.5, step: 0.01)
-        }
-    }
-
-    @ViewBuilder
-    func plainSilenceSections(_ profile: AudioProfile, _ plan: CutPlan) -> some View {
-        Section("Aperçu des coupes") {
-            CutStrip(profile: profile, plan: plan)
-            Text(String(format: "%d coupes · %.1f s retirées · %@ → %@ (−%d %%)",
-                        plan.cuts.count, plan.removedSeconds, clock(profile.duration),
-                        clock(plan.keptSeconds), Int((plan.removedSeconds / max(profile.duration, 1) * 100).rounded())))
-                .font(.callout)
-            ForEach(Array(plan.cuts.prefix(6).enumerated()), id: \.offset) { _, cut in
-                HStack {
-                    Text("\(clock(cut.start)) → \(clock(cut.end))").monospacedDigit()
-                    Spacer()
-                    Text(String(format: "−%.1f s", cut.end - cut.start)).foregroundStyle(.secondary)
-                }
-                .font(.caption)
-            }
-            if plan.cuts.count > 6 {
-                Text("+ \(plan.cuts.count - 6) autres coupes").font(.caption).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    @ViewBuilder
-    func autoSections(_ profile: AudioProfile) -> some View {
-        Section("Montage auto") {
-            Toggle("Durée cible", isOn: $model.useTarget)
-            if model.useTarget {
-                LabeledContent(clock(model.targetSeconds)) {
-                    Slider(value: $model.targetSeconds, in: 10 ... max(30, profile.duration), step: 5)
-                }
-            } else {
-                Text("Sans durée cible, l'IA retire seulement les doublons et les prises ratées.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Button(model.auto == nil ? "Générer le montage" : "Régénérer") { model.generate(scripted: false) }
-                .disabled(model.busy)
-                .keyboardShortcut(.defaultAction)
-        }
-
-        if let auto = model.auto {
-            aiPreview(auto, profile, target: model.useTarget ? model.targetSeconds : nil)
-        }
-    }
-
-    @ViewBuilder
-    func aiPreview(_ auto: AutoResult, _ profile: AudioProfile, target: Double?, plan: CutPlan? = nil) -> some View {
-        let shown = plan ?? auto.plan
-        let scriptedMode = target == nil && plan != nil
-        let cut = scriptedMode ? model.cutCamera : true
-        let keptIDs = auto.ids(cuttingCamera: cut)
-        let keptPhrases = keptIDs.map { auto.phrases(cuttingCamera: cut)[$0] }
-        let removed = auto.phrases.filter { !auto.ids.contains($0.id) && !auto.camera.contains($0.id) }
-        let camera = auto.phrases.filter { auto.camera.contains($0.id) }
-        let mixed = auto.phrases.filter { !$0.cameraWords.isEmpty }
-        Section("Aperçu du montage") {
-                CutStrip(profile: profile, plan: shown)
-                Text(target.map { String(format: "%@ obtenus pour %@ demandés · %d clips", clock(shown.keptSeconds), clock($0), shown.segments.count) }
-                     ?? String(format: "%@ → %@ · %d clips", clock(profile.duration), clock(shown.keptSeconds), shown.segments.count))
-                    .font(.callout)
-                if !auto.note.isEmpty { Text(auto.note).font(.caption).foregroundStyle(.secondary) }
-                ForEach(Array(keptPhrases.prefix(8).enumerated()), id: \.offset) { i, p in
-                    HStack(alignment: .top) {
-                        Text("\(i + 1)").foregroundStyle(.secondary).frame(width: 18, alignment: .trailing)
-                        Text(p.text).lineLimit(2)
-                        Spacer(minLength: 4)
-                        Text(clock(p.start)).monospacedDigit().foregroundStyle(.secondary)
-                    }
-                    .font(.caption)
-                }
-                if keptPhrases.count > 8 {
-                    Text("+ \(keptPhrases.count - 8) autres phrases").font(.caption).foregroundStyle(.secondary)
-                }
-        }
-        if !camera.isEmpty || !mixed.isEmpty {
-            Section("Caméraman (\(camera.count + mixed.count))\(cut ? " · coupé" : " · gardé")") {
-                ForEach(camera.prefix(12), id: \.id) { p in
-                    HStack(alignment: .top) {
-                        Text(p.text).strikethrough(cut).lineLimit(2)
-                        Spacer(minLength: 4)
-                        Text(clock(p.start)).monospacedDigit()
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-                ForEach(mixed.prefix(6), id: \.id) { p in
-                    HStack(alignment: .top) {
-                        Text(p.cameraWords.sorted().filter { $0 < p.words.count }.map { p.words[$0].text }.joined(separator: " "))
-                            .strikethrough(cut).lineLimit(2)
-                        Spacer(minLength: 4)
-                        Text(clock(p.start)).monospacedDigit()
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-                if camera.count > 12 { Text("+ \(camera.count - 12) autres").font(.caption).foregroundStyle(.secondary) }
-            }
-        }
-        if target == nil, !removed.isEmpty {
-            Section("Prises retirées (\(removed.count))") {
-                ForEach(removed.prefix(12), id: \.id) { p in
-                    HStack(alignment: .top) {
-                        Text(p.text).strikethrough().lineLimit(2)
-                        Spacer(minLength: 4)
-                        Text(clock(p.start)).monospacedDigit()
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-                if removed.count > 12 {
-                    Text("+ \(removed.count - 12) autres").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }
     }
 }
 

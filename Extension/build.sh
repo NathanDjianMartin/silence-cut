@@ -8,6 +8,7 @@ rm -rf build && mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/PlugIns/SilenceCut
 
 swiftc -O -target arm64-apple-macos26.0 -o "$OUT/Contents/MacOS/SilenceCut" App/main.swift
 cp App.plist "$OUT/Contents/Info.plist"
+mkdir -p "$OUT/Contents/Resources" && cp Assets/AppIcon.icns "$OUT/Contents/Resources/"
 
 # Relay that runs the `claude` command for the sandboxed extension (started by launchd, see install.sh).
 mkdir -p "$OUT/Contents/Helpers"
@@ -22,6 +23,7 @@ swiftc -O -target arm64-apple-macos26.0 -application-extension -parse-as-library
   -framework ProExtensionHost -framework Speech -import-objc-header Bridging-Header.h -Xcc -I"$SDK/usr/include" \
   -o "$APPEX/Contents/MacOS/SilenceCutExt" Sources/*.swift
 cp Extension.plist "$APPEX/Contents/Info.plist"
+mkdir -p "$APPEX/Contents/Resources" && cp Assets/AppIcon.icns "$APPEX/Contents/Resources/"
 
 IDENTITY="${IDENTITY:--}"
 codesign --force --sign "$IDENTITY" --entitlements Extension.entitlements "$APPEX"
