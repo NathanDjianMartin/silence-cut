@@ -22,7 +22,8 @@ cat > "$AGENT" <<PLIST
 </dict></plist>
 PLIST
 launchctl bootout "gui/$(id -u)/com.nathan.silencecut.bridge" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$AGENT"
+# bootout returns before the agent is gone: retry until launchd accepts it again.
+for _ in 1 2 3 4 5 6 7 8 9 10; do launchctl bootstrap "gui/$(id -u)" "$AGENT" 2>/dev/null && break; sleep 0.5; done
 sleep 1
 curl -s http://127.0.0.1:47821/health && echo
 
