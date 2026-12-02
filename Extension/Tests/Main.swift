@@ -12,14 +12,19 @@ import Foundation
         print(String(format: "durée %.1f s · silences seuls : %.1f s gardées", profile.duration, silences.keptSeconds))
         let caf = FileManager.default.temporaryDirectory.appendingPathComponent("x.caf")
         try await extractAudio(from: url, to: caf)
-        let phrases = try await transcribe(audio: caf, duration: profile.duration)
+        let phrases = try measureVoices(try await transcribe(audio: caf, duration: profile.duration), audio: caf)
         print("bridge:", await bridgeReady())
         let t0 = Date()
         let r = try await buildAutoEdit(phrases: phrases, profile: profile, target: nil, model: model, maxPause: 0.5)
         print(String(format: "claude %.0f s", Date().timeIntervalSince(t0)))
         let kept = Set(r.ids)
-        for p in r.phrases { print(kept.contains(p.id) ? "  +" : "  -", p.id, String(format: "%.1f", p.start), p.text) }
-        let final = scriptedPlan(ids: r.ids, phrases: r.phrases, profile: profile, settings: SilenceSettings())
+        for p in r.phrases {
+            let mark = r.camera.contains(p.id) ? "  C" : kept.contains(p.id) ? "  +" : "  -"
+            let words = p.cameraWords.sorted().map { p.words[$0].text }.joined(separator: " ")
+            print(mark, p.id, String(format: "%.1f", p.start), "[\(voiceHint(p))]", p.text, words.isEmpty ? "" : "  <caméraman : \(words)>")
+        }
+        let final = scriptedPlan(ids: r.ids(cuttingCamera: true), phrases: r.phrases(cuttingCamera: true), profile: profile,
+                                 settings: SilenceSettings())
         print(String(format: "final %.1f s (%d clips) · note : %@", final.keptSeconds, final.segments.count, r.note))
     }
 }

@@ -35,6 +35,10 @@ final class PanelModel: ObservableObject {
         }
     }
     @Published var scripted: AutoResult?
+    /// Removes what the camera operator says (questions, cues). Applied live, without calling Claude again.
+    @Published var cutCamera = UserDefaults.standard.object(forKey: "cutCamera") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(cutCamera, forKey: "cutCamera") }
+    }
     @Published var showSettings = false
 
     /// Recomputed from the cached audio levels, so sliders react instantly.
@@ -43,7 +47,8 @@ final class PanelModel: ObservableObject {
     /// AI-chosen phrases + the silence settings, recomputed live (the AI is not called again).
     var scriptedPlan: CutPlan? {
         guard let scripted, let profile else { return nil }
-        return silenceCutScripted(scripted.ids, scripted.phrases, profile, settings)
+        return silenceCutScripted(scripted.ids(cuttingCamera: cutCamera), scripted.phrases(cuttingCamera: cutCamera),
+                                  profile, settings)
     }
 
     /// What gets dragged / imported: the silence cut, or the AI edit.
@@ -215,6 +220,8 @@ final class PanelModel: ObservableObject {
                     phrases = try await transcribe(audio: caf, duration: profile.duration) { p in
                         Task { @MainActor in self.progress = 0.15 + p * 0.7 }
                     }
+                    status = "Analyse des voix…"
+                    phrases = try measureVoices(phrases!, audio: caf)
                     self.phrases = phrases
                 }
                 status = isScripted ? "Claude repère les prises ratées…" : "Claude construit le montage…"
@@ -426,6 +433,7 @@ extension PanelView {
             if model.scriptedAI {
                 Text("Coupe les silences, puis Claude retire les répétitions et les prises ratées. Garde l'ordre et tout le reste.")
                     .font(.caption).foregroundStyle(.secondary)
+                Toggle("Couper le caméraman", isOn: $model.cutCamera)
                 Button(model.scripted == nil ? "Analyser avec l'IA" : "Relancer l'IA") { model.generate(scripted: true) }
                     .disabled(model.busy)
                     .keyboardShortcut(.defaultAction)
@@ -501,15 +509,20 @@ extension PanelView {
     @ViewBuilder
     func aiPreview(_ auto: AutoResult, _ profile: AudioProfile, target: Double?, plan: CutPlan? = nil) -> some View {
         let shown = plan ?? auto.plan
-        let kept = Set(auto.ids)
-        let removed = auto.phrases.filter { !kept.contains($0.id) }
+        let scriptedMode = target == nil && plan != nil
+        let cut = scriptedMode ? model.cutCamera : true
+        let keptIDs = auto.ids(cuttingCamera: cut)
+        let keptPhrases = keptIDs.map { auto.phrases(cuttingCamera: cut)[$0] }
+        let removed = auto.phrases.filter { !auto.ids.contains($0.id) && !auto.camera.contains($0.id) }
+        let camera = auto.phrases.filter { auto.camera.contains($0.id) }
+        let mixed = auto.phrases.filter { !$0.cameraWords.isEmpty }
         Section("Aperçu du montage") {
                 CutStrip(profile: profile, plan: shown)
                 Text(target.map { String(format: "%@ obtenus pour %@ demandés · %d clips", clock(shown.keptSeconds), clock($0), shown.segments.count) }
                      ?? String(format: "%@ → %@ · %d clips", clock(profile.duration), clock(shown.keptSeconds), shown.segments.count))
                     .font(.callout)
                 if !auto.note.isEmpty { Text(auto.note).font(.caption).foregroundStyle(.secondary) }
-                ForEach(Array(auto.kept.prefix(8).enumerated()), id: \.offset) { i, p in
+                ForEach(Array(keptPhrases.prefix(8).enumerated()), id: \.offset) { i, p in
                     HStack(alignment: .top) {
                         Text("\(i + 1)").foregroundStyle(.secondary).frame(width: 18, alignment: .trailing)
                         Text(p.text).lineLimit(2)
@@ -518,9 +531,33 @@ extension PanelView {
                     }
                     .font(.caption)
                 }
-                if auto.kept.count > 8 {
-                    Text("+ \(auto.kept.count - 8) autres phrases").font(.caption).foregroundStyle(.secondary)
+                if keptPhrases.count > 8 {
+                    Text("+ \(keptPhrases.count - 8) autres phrases").font(.caption).foregroundStyle(.secondary)
                 }
+        }
+        if !camera.isEmpty || !mixed.isEmpty {
+            Section("Caméraman (\(camera.count + mixed.count))\(cut ? " · coupé" : " · gardé")") {
+                ForEach(camera.prefix(12), id: \.id) { p in
+                    HStack(alignment: .top) {
+                        Text(p.text).strikethrough(cut).lineLimit(2)
+                        Spacer(minLength: 4)
+                        Text(clock(p.start)).monospacedDigit()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                ForEach(mixed.prefix(6), id: \.id) { p in
+                    HStack(alignment: .top) {
+                        Text(p.cameraWords.sorted().filter { $0 < p.words.count }.map { p.words[$0].text }.joined(separator: " "))
+                            .strikethrough(cut).lineLimit(2)
+                        Spacer(minLength: 4)
+                        Text(clock(p.start)).monospacedDigit()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                if camera.count > 12 { Text("+ \(camera.count - 12) autres").font(.caption).foregroundStyle(.secondary) }
+            }
         }
         if target == nil, !removed.isEmpty {
             Section("Prises retirées (\(removed.count))") {

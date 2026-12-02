@@ -13,6 +13,9 @@ struct Phrase {
     var text: String
     var words: [Word] = []
     var hesitations: Set<Int> = []   // indices in `words` to cut out ("euh", stutters…)
+    var cameraWords: Set<Int> = []   // indices in `words` said by the camera operator, when the segment mixes both voices
+    var voice: VoiceStats? = nil
+    var voiceGroup: Int? = nil       // 0 = the voice that talks the most, 1 = the other one
     var duration: Double { end - start }
 }
 
@@ -23,6 +26,15 @@ struct AutoResult {
     var kept: [Phrase]      // in final order
     var total: Double
     var note: String
+    var camera: Set<Int> = []   // phrases said by the camera operator (removed when "Couper le caméraman" is on)
+
+    /// Kept phrase ids, minus the camera operator's phrases when asked.
+    func ids(cuttingCamera cut: Bool) -> [Int] { cut ? ids.filter { !camera.contains($0) } : ids }
+
+    /// Phrases with the camera operator's words inside mixed segments turned into cuts when asked.
+    func phrases(cuttingCamera cut: Bool) -> [Phrase] {
+        cut ? phrases.map { var p = $0; p.hesitations.formUnion(p.cameraWords); return p } : phrases
+    }
 }
 
 enum AutoEditError: LocalizedError {
@@ -163,11 +175,11 @@ private func fmt(_ s: Double) -> String { String(format: "%.1f", s) }
 /// Asks Claude which phrases to keep. With a target duration it picks/reorders to approach it (and is nudged if the total
 /// misses); without one it only removes duplicates and failed takes, keeping everything else in order.
 func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, model: String,
-                       totalFor: ([Int]) -> Double) async throws -> (ids: [Int], note: String, hesitations: [(Int, Int)]) {
+                       totalFor: ([Int]) -> Double) async throws -> Choice {
     let listing = phrases.enumerated().map { i, p in
         let pause = i > 0 ? p.start - phrases[i - 1].end : p.start
         let unfinished = p.text.last.map { !".?!…".contains($0) } ?? true
-        return "\(p.id) | \(fmt(p.duration)) s | pause avant \(fmt(pause)) s | \(unfinished ? "[sans ponctuation finale] " : "")\(indexed(p))"
+        return "\(p.id) | \(fmt(p.duration)) s | pause avant \(fmt(pause)) s | \(voiceHint(p)) | \(unfinished ? "[sans ponctuation finale] " : "")\(indexed(p))"
     }.joined(separator: "\n")
     var messages: [[String: String]] = [["role": "user", "content": "Transcription :\n\(listing)"]]
 
@@ -199,18 +211,32 @@ func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, model: String,
         Garde tout le texte qui n'a pas été redit, dans l'ordre chronologique d'origine. Ne réordonne pas, ne résume pas.
 
 
+        Deux voix : le rush est filmé par un caméraman qui parle parfois (questions, relances, consignes comme « vas-y », \
+        « c'est bon », « on la refait », réactions, rires). Chaque segment porte un indice de voix mesuré sur l'audio : \
+        voix A = la voix qui parle le plus, voix B = l'autre, avec le niveau en dB et la hauteur en Hz. Derrière la caméra, \
+        la voix du caméraman a souvent un niveau et une hauteur différents de la personne filmée. Ces mesures sont des indices \
+        imparfaits : décide surtout avec le sens (qui pose la question, qui répond, qui parle de « tes vidéos », « ton agence »), \
+        et s'il n'y a qu'une seule personne qui parle, ne marque personne. Donne sous "camera" les ids des segments dits par \
+        le caméraman. Si un segment mélange les deux voix, donne sous "camera_mots" [[id, index du mot], ...] les mots du \
+        caméraman et ne mets pas ce segment dans "camera".
+
         Hésitations : dans les segments que tu gardes, repère aussi les mots à couper qui ne portent aucun sens : « euh », \
         « heu », « hum », « bah »/« ben » d'hésitation, « genre » ou « du coup » tics sans valeur, et le premier mot d'une \
         répétition bégayée (« le le », « on a on a »). Chaque mot est précédé de son index entre crochets. Donne-les sous \
         "hesitations" : [[id du segment, index du mot], ...]. Ne coupe pas un mot nécessaire au sens.
+        Juge les prises ratées voix par voix : une question du caméraman n'est pas une prise ratée de la personne filmée. \
+        Mets dans "keep" la meilleure prise de chaque passage des DEUX voix ; le caméraman est retiré ensuite grâce à "camera".
 
         Réponds uniquement par un objet JSON, dans cet ordre :
         {"analyse":[{"idee":"résumé court du passage","tentatives":[ids],"gardee":[ids de la prise retenue]}],
-         "keep":[tous les ids gardés, dans l'ordre],"hesitations":[[id,index],...],"note":"une phrase résumant ce que tu as retiré"}
+         "keep":[tous les ids gardés, dans l'ordre],"hesitations":[[id,index],...],"camera":[ids],"camera_mots":[[id,index],...],
+         "note":"une phrase résumant ce que tu as retiré"}
         """
         let reply = try await callClaude(system: system, messages: messages, model: model)
         guard let parsed = parseKeep(reply, valid: phrases.count) else { throw AutoEditError.badAnswer }
-        return (dropRestarts(parsed.ids.sorted(), phrases), parsed.note, parsed.hesitations)
+        var choice = parsed
+        choice.ids = dropRestarts(parsed.ids.sorted(), phrases)
+        return choice
     }
 
     let tolerance = max(3.0, target * 0.05)
@@ -226,17 +252,27 @@ func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, model: String,
     - Dans les phrases gardées, repère les mots à couper qui ne portent aucun sens (« euh », « heu », « hum », « ben »/« bah » \
       d'hésitation, tics sans valeur, premier mot d'une répétition bégayée). Chaque mot est précédé de son index entre crochets ; \
       donne-les sous "hesitations" : [[id de la phrase, index du mot], ...].
-    Réponds uniquement par un objet JSON : {"keep":[ids dans l'ordre final],"hesitations":[[id,index],...],"note":"une phrase expliquant tes choix"}
+    - Ne garde jamais une phrase du caméraman : le montage ne contient que la personne filmée.
+    Deux voix : le rush est filmé par un caméraman qui parle parfois (questions, relances, consignes comme « vas-y », \
+    « c'est bon », « on la refait », réactions, rires). Chaque segment porte un indice de voix mesuré sur l'audio : \
+    voix A = la voix qui parle le plus, voix B = l'autre, avec le niveau en dB et la hauteur en Hz. Derrière la caméra, \
+    la voix du caméraman a souvent un niveau et une hauteur différents de la personne filmée. Ces mesures sont des indices \
+    imparfaits : décide surtout avec le sens (qui pose la question, qui répond, qui parle de « tes vidéos », « ton agence »), \
+    et s'il n'y a qu'une seule personne qui parle, ne marque personne. Donne sous "camera" les ids des segments dits par \
+    le caméraman. Si un segment mélange les deux voix, donne sous "camera_mots" [[id, index du mot], ...] les mots du \
+    caméraman et ne mets pas ce segment dans "camera".
+    Réponds uniquement par un objet JSON : {"keep":[ids dans l'ordre final],"hesitations":[[id,index],...],"camera":[ids],\
+    "camera_mots":[[id,index],...],"note":"une phrase expliquant tes choix"}
     """
 
-    var best: (ids: [Int], note: String, hes: [(Int, Int)], error: Double)?
+    var best: (choice: Choice, error: Double)?
     for attempt in 0 ..< 3 {
         let reply = try await callClaude(system: system, messages: messages, model: model)
         guard let parsed = parseKeep(reply, valid: phrases.count) else { throw AutoEditError.badAnswer }
-        let total = totalFor(parsed.ids)
+        let total = totalFor(parsed.ids.filter { !parsed.camera.contains($0) })
         let error = abs(total - target)
         trace("attempt \(attempt): \(parsed.ids.count) phrases, \(fmt(total)) s for target \(fmt(target)) s")
-        if best == nil || error < best!.error { best = (parsed.ids, parsed.note, parsed.hesitations, error) }
+        if best == nil || error < best!.error { best = (parsed, error) }
         if error <= tolerance { break }
         messages.append(["role": "assistant", "content": reply])
         messages.append(["role": "user", "content": """
@@ -244,21 +280,33 @@ func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, model: String,
             Ajuste la sélection pour viser \(fmt(target)) s et renvoie le JSON complet.
             """])
     }
-    return (best!.ids, best!.note, best!.hes)
+    return best!.choice
 }
 
-private func parseKeep(_ text: String, valid count: Int) -> (ids: [Int], note: String, hesitations: [(Int, Int)])? {
+struct Choice {
+    var ids: [Int]
+    var note: String
+    var hesitations: [(Int, Int)]
+    var camera: Set<Int>
+    var cameraWords: [(Int, Int)]
+}
+
+private func parseKeep(_ text: String, valid count: Int) -> Choice? {
     guard let a = text.firstIndex(of: "{"), let b = text.lastIndex(of: "}"), a < b,
           let json = try? JSONSerialization.jsonObject(with: Data(text[a ... b].utf8)) as? [String: Any],
           let keep = json["keep"] as? [Any] else { return nil }
     var seen = Set<Int>()
     let ids = keep.compactMap { ($0 as? Int) ?? Int("\($0)") }.filter { $0 >= 0 && $0 < count && seen.insert($0).inserted }
-    let hes: [(Int, Int)] = (json["hesitations"] as? [[Any]] ?? []).compactMap { pair in
-        guard pair.count == 2, let p = (pair[0] as? Int) ?? Int("\(pair[0])"), let w = (pair[1] as? Int) ?? Int("\(pair[1])")
-        else { return nil }
-        return (p, w)
+    func pairs(_ key: String) -> [(Int, Int)] {
+        (json[key] as? [[Any]] ?? []).compactMap { pair in
+            guard pair.count == 2, let p = (pair[0] as? Int) ?? Int("\(pair[0])"), let w = (pair[1] as? Int) ?? Int("\(pair[1])")
+            else { return nil }
+            return (p, w)
+        }
     }
-    return ids.isEmpty ? nil : (ids, json["note"] as? String ?? "", hes)
+    let camera = Set((json["camera"] as? [Any] ?? []).compactMap { ($0 as? Int) ?? Int("\($0)") }.filter { $0 >= 0 && $0 < count })
+    return ids.isEmpty ? nil : Choice(ids: ids, note: json["note"] as? String ?? "", hesitations: pairs("hesitations"),
+                                      camera: camera, cameraWords: pairs("camera_mots"))
 }
 
 /// URL of the bridge agent (Bridge/main.swift) that runs `claude -p` outside the sandbox.
@@ -397,13 +445,24 @@ func scriptedPlan(ids: [Int], phrases: [Phrase], profile: AudioProfile, settings
 
 func buildAutoEdit(phrases: [Phrase], profile: AudioProfile, target: Double?, model: String,
                    maxPause: Double) async throws -> AutoResult {
-    let (ids, note, hesitations) = try await chooseKeptPhrases(phrases, target: target, model: model) { ids in
+    let c = try await chooseKeptPhrases(phrases, target: target, model: model) { ids in
         autoPlan(ids: ids, phrases: phrases, profile: profile, maxPause: maxPause).keptSeconds
     }
+    // Montage auto only ever keeps the person filmed; the Silences tab keeps both voices and lets the toggle decide.
+    let ids = target == nil ? c.ids : c.ids.filter { !c.camera.contains($0) }
     var marked = phrases
-    for (p, w) in hesitations where p < marked.count && ids.contains(p) && w >= 0 && w < marked[p].words.count {
+    for (p, w) in c.hesitations where p < marked.count && ids.contains(p) && w >= 0 && w < marked[p].words.count {
         marked[p].hesitations.insert(w)
     }
-    let plan = autoPlan(ids: ids, phrases: marked, profile: profile, maxPause: maxPause)
-    return AutoResult(ids: ids, plan: plan, phrases: marked, kept: ids.map { marked[$0] }, total: plan.keptSeconds, note: note)
+    for (p, w) in c.cameraWords where p < marked.count && !c.camera.contains(p) && w >= 0 && w < marked[p].words.count {
+        marked[p].cameraWords.insert(w)
+    }
+    trace("camera: \(c.camera.sorted()) words: \(c.cameraWords.count)")
+    var result = AutoResult(ids: ids, plan: CutPlan(segments: [], cuts: [], removedSeconds: 0, keptSeconds: 0), phrases: marked,
+                            kept: [], total: 0, note: c.note, camera: c.camera)
+    let cutIDs = result.ids(cuttingCamera: true), cutPhrases = result.phrases(cuttingCamera: true)
+    result.plan = autoPlan(ids: cutIDs, phrases: cutPhrases, profile: profile, maxPause: maxPause)
+    result.kept = cutIDs.map { cutPhrases[$0] }
+    result.total = result.plan.keptSeconds
+    return result
 }
