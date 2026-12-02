@@ -190,26 +190,21 @@ func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, model: String,
         numérotés, avec leur durée, la pause qui les précède, et un indice [sans ponctuation finale] quand le segment \
         semble coupé.
 
-        Ton travail : ne garder que la MEILLEURE PRISE de chaque passage du texte, c'est-à-dire reconstituer le texte final \
-        propre, tel qu'il doit être dit une seule fois.
+        Ton travail : retirer UNIQUEMENT les doublons, c'est-à-dire les passages que la personne a dits plusieurs fois, \
+        et ne garder qu'une prise de chacun.
 
-        Une PRISE RATÉE n'est pas forcément une copie exacte de la bonne. C'est tout segment qui fait partie d'une tentative \
-        abandonnée ou défaillante :
-        - une phrase coupée en plein milieu, que la personne recommence juste après (même si ce début n'apparaît qu'en partie \
-          dans la reprise, ou avec d'autres mots) : le début coupé est une prise ratée, ne le garde JAMAIS ;
-        - un faux départ, un mot ou un groupe de mots répété avant de relancer la phrase ;
-        - une phrase terminée mais mal dite (mot buté, hésitation, « euh », mauvaise formulation) qui est redite ensuite ;
-        - une phrase inachevée suivie d'une pause puis d'une nouvelle tentative de la même idée ;
-        - une réflexion à voix haute ou un commentaire hors texte (« attends », « je la refais »).
-        Indices : une pause avant un segment qui recommence le début d'un précédent, un segment sans ponctuation finale \
-        suivi d'un segment qui reprend la même idée, plusieurs segments qui commencent par les mêmes mots.
+        Un segment est un doublon seulement si son contenu est redit plus loin dans le rush : mêmes mots ou presque, \
+        même phrase du texte. Ça couvre :
+        - une phrase dite en entier puis redite ;
+        - un début de phrase abandonné (faux départ) que la personne recommence juste après ;
+        - une phrase coupée en plein milieu puis reprise depuis le début.
+        Tout le reste est GARDÉ, même si ça te semble mal dit, hésitant, hors sujet, inachevé ou inutile : une phrase qui \
+        n'est dite qu'une fois n'est jamais retirée. Deux phrases qui parlent du même sujet avec des mots différents ne sont \
+        pas des doublons. En cas de doute, garde.
 
-        Quand une même idée apparaît plusieurs fois, garde la dernière prise COMPLÈTE et fluide (en général la dernière, \
-        mais si la toute dernière est elle-même coupée ou ratée, garde la précédente complète). Si une prise complète \
-        existe, aucun morceau des tentatives précédentes ne doit subsister. Une prise est complète seulement si elle va \
-        jusqu'au bout de la phrase ; ses segments consécutifs vont ensemble.
-        Garde tout le texte qui n'a pas été redit, dans l'ordre chronologique d'origine. Ne réordonne pas, ne résume pas.
-
+        Quand un passage est dit plusieurs fois, garde la dernière prise complète (si la toute dernière est elle-même \
+        coupée, garde la précédente complète) et retire les autres en entier. Une prise peut s'étendre sur plusieurs \
+        segments consécutifs, qui vont ensemble. Ne réordonne pas, ne résume pas.
 
         Deux voix : le rush est filmé par un caméraman qui parle parfois (questions, relances, consignes comme « vas-y », \
         « c'est bon », « on la refait », réactions, rires). Chaque segment porte un indice de voix mesuré sur l'audio : \
@@ -230,14 +225,15 @@ func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, model: String,
         Mets dans "keep" la meilleure prise de chaque passage des DEUX voix ; le caméraman est retiré ensuite grâce à "camera".
 
         Réponds uniquement par un objet JSON, dans cet ordre :
-        {"analyse":[{"idee":"résumé court du passage","tentatives":[ids],"gardee":[ids de la prise retenue]}],
+        {"doublons":[{"retire":[ids des prises retirées],"redit_par":[ids de la prise gardée]}],
          "keep":[tous les ids gardés, dans l'ordre],"hesitations":[[id,index],...],"camera":[ids],"camera_mots":[[id,index],...],
          "note":"une phrase résumant ce que tu as retiré"}
+        Tout segment absent de "keep" doit apparaître dans "retire" avec la prise qui le redit.
         """
         let reply = try await callClaude(system: system, messages: messages, model: model)
         guard let parsed = parseKeep(reply, valid: phrases.count) else { throw AutoEditError.badAnswer }
         var choice = parsed
-        choice.ids = dropRestarts(parsed.ids.sorted(), phrases)
+        choice.ids = dropRestarts(onlyDuplicates(parsed, reply: reply, phrases), phrases)
         return choice
     }
 
@@ -343,6 +339,43 @@ private func callClaude(system: String, messages: [[String: String]], model: Str
         throw AutoEditError.api(json?["error"] as? String ?? "HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
     }
     return text
+}
+
+private func contentWords(_ text: String) -> [String] {
+    text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "’" })
+        .map(String.init).filter { $0.count >= 3 }
+}
+
+/// Safety net for the Silences tab: a segment is only removed when Claude names the take that says it again, that take
+/// comes later and is kept, and it really repeats the removed words. Everything else is put back, in order.
+private func onlyDuplicates(_ c: Choice, reply: String, _ phrases: [Phrase]) -> [Int] {
+    var redoneBy: [Int: [Int]] = [:]
+    if let a = reply.firstIndex(of: "{"), let b = reply.lastIndex(of: "}"),
+       let json = try? JSONSerialization.jsonObject(with: Data(reply[a ... b].utf8)) as? [String: Any] {
+        for group in json["doublons"] as? [[String: Any]] ?? [] {
+            func ints(_ k: String) -> [Int] {
+                (group[k] as? [Any] ?? []).compactMap { ($0 as? Int) ?? Int("\($0)") }.filter { $0 >= 0 && $0 < phrases.count }
+            }
+            for id in ints("retire") { redoneBy[id, default: []] += ints("redit_par") }
+        }
+    }
+    let kept = Set(c.ids)
+    var out: [Int] = []
+    for p in phrases {
+        if kept.contains(p.id) || c.camera.contains(p.id) { out.append(p.id); continue }
+        let later = (redoneBy[p.id] ?? []).filter { $0 > p.id && kept.contains($0) }
+        let words = contentWords(p.text)
+        let retake = Set(later.flatMap { contentWords(phrases[$0].text) })
+        let shared = words.filter { retake.contains($0) }.count
+        // Short false starts ("La première étape c'est de") need most of their words in the retake; at least 1 shared word.
+        if !later.isEmpty, shared >= 1, Double(shared) >= Double(words.count) * 0.5 {
+            trace("duplicate \(p.id) redone by \(later)")
+        } else {
+            trace("put back \(p.id): not a duplicate (\(shared)/\(words.count) words in \(later))")
+            out.append(p.id)
+        }
+    }
+    return out
 }
 
 /// Safety net: if a kept segment is directly followed by a longer one that starts with the same words,

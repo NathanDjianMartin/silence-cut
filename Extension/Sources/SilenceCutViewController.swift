@@ -245,7 +245,7 @@ final class PanelModel: ObservableObject {
                     phrases = try measureVoices(phrases!, audio: caf)
                     self.phrases = phrases
                 }
-                status = isScripted ? "Claude repère les prises ratées…" : "Claude construit le montage…"
+                status = isScripted ? "Claude repère les prises en double…" : "Claude construit le montage…"
                 progress = 0.9
                 let result = try await buildAutoEdit(phrases: phrases!, profile: profile, target: target,
                                                      model: model, maxPause: maxPause)
@@ -438,7 +438,7 @@ struct PanelView: View {
         Section("Coupes") {
             row("Silences", seconds(model.removedBySilences))
             Toggle(isOn: $model.scriptedAI) {
-                row("Prises ratées et répétitions", model.mode == .silences ? seconds(model.removedByTakes) : "")
+                row("Prises en double", model.mode == .silences ? seconds(model.removedByTakes) : "")
             }
             Toggle(isOn: $model.cutCamera) {
                 row("Caméraman", model.mode == .silences && model.cutCamera ? seconds(model.removedByCamera) : "")
