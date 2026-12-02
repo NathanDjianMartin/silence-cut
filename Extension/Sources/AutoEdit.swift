@@ -1,7 +1,8 @@
 import AVFoundation
 import Speech
 
-// Automatic edit: on-device transcription -> Claude picks/reorders phrases to hit a target duration -> cut plan.
+// Automatic edit: on-device transcription -> Claude (the `claude` command, through the local bridge) picks/reorders
+// phrases -> cut plan.
 
 struct Word { var text: String; var start: Double; var end: Double }
 
@@ -25,13 +26,13 @@ struct AutoResult {
 }
 
 enum AutoEditError: LocalizedError {
-    case noKey, unsupportedLocale, noSpeech, api(String), badAnswer
+    case noBridge, unsupportedLocale, noSpeech, api(String), badAnswer
     var errorDescription: String? {
         switch self {
-        case .noKey: return "Ajoutez votre clé API Anthropic."
+        case .noBridge: return "Le relais Claude ne répond pas. Relancez Extension/install.sh."
         case .unsupportedLocale: return "Transcription française indisponible sur ce Mac."
         case .noSpeech: return "Aucune parole détectée dans ce média."
-        case .api(let m): return "Erreur API : \(m)"
+        case .api(let m): return "Erreur Claude : \(m)"
         case .badAnswer: return "Réponse de l'IA illisible."
         }
     }
@@ -161,7 +162,7 @@ private func fmt(_ s: Double) -> String { String(format: "%.1f", s) }
 
 /// Asks Claude which phrases to keep. With a target duration it picks/reorders to approach it (and is nudged if the total
 /// misses); without one it only removes duplicates and failed takes, keeping everything else in order.
-func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, apiKey: String,
+func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, model: String,
                        totalFor: ([Int]) -> Double) async throws -> (ids: [Int], note: String, hesitations: [(Int, Int)]) {
     let listing = phrases.enumerated().map { i, p in
         let pause = i > 0 ? p.start - phrases[i - 1].end : p.start
@@ -207,7 +208,7 @@ func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, apiKey: String,
         {"analyse":[{"idee":"résumé court du passage","tentatives":[ids],"gardee":[ids de la prise retenue]}],
          "keep":[tous les ids gardés, dans l'ordre],"hesitations":[[id,index],...],"note":"une phrase résumant ce que tu as retiré"}
         """
-        let reply = try await callClaude(system: system, messages: messages, apiKey: apiKey)
+        let reply = try await callClaude(system: system, messages: messages, model: model)
         guard let parsed = parseKeep(reply, valid: phrases.count) else { throw AutoEditError.badAnswer }
         return (dropRestarts(parsed.ids.sorted(), phrases), parsed.note, parsed.hesitations)
     }
@@ -230,7 +231,7 @@ func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, apiKey: String,
 
     var best: (ids: [Int], note: String, hes: [(Int, Int)], error: Double)?
     for attempt in 0 ..< 3 {
-        let reply = try await callClaude(system: system, messages: messages, apiKey: apiKey)
+        let reply = try await callClaude(system: system, messages: messages, model: model)
         guard let parsed = parseKeep(reply, valid: phrases.count) else { throw AutoEditError.badAnswer }
         let total = totalFor(parsed.ids)
         let error = abs(total - target)
@@ -260,34 +261,35 @@ private func parseKeep(_ text: String, valid count: Int) -> (ids: [Int], note: S
     return ids.isEmpty ? nil : (ids, json["note"] as? String ?? "", hes)
 }
 
-private func callClaude(system: String, messages: [[String: String]], apiKey: String,
-                        model: String = "claude-sonnet-5-5") async throws -> String {
-    do { return try await sendClaude(system: system, messages: messages, apiKey: apiKey, model: model) }
-    catch AutoEditError.api(let message) where model != "claude-sonnet-5-5" {
-        trace("model \(model) failed (\(message)), falling back to sonnet")
-        return try await sendClaude(system: system, messages: messages, apiKey: apiKey, model: "claude-sonnet-5-5")
-    }
+/// URL of the bridge agent (Bridge/main.swift) that runs `claude -p` outside the sandbox.
+let bridgeURL = URL(string: "http://127.0.0.1:47821")!
+
+/// True when the bridge answers and found the `claude` command.
+func bridgeReady() async -> Bool {
+    var req = URLRequest(url: bridgeURL.appendingPathComponent("health"))
+    req.timeoutInterval = 2
+    guard let (data, _) = try? await URLSession.shared.data(for: req),
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+    return !(json["claude"] as? String ?? "").isEmpty
 }
 
-private func sendClaude(system: String, messages: [[String: String]], apiKey: String, model: String) async throws -> String {
-    var req = URLRequest(url: URL(string: "https://api.anthropic.com/v1/messages")!)
+/// One Claude turn through the bridge. The CLI takes a single prompt, so earlier turns are folded into it.
+private func callClaude(system: String, messages: [[String: String]], model: String) async throws -> String {
+    let prompt = messages.count == 1 ? messages[0]["content"] ?? "" : messages.map { m in
+        (m["role"] == "assistant" ? "Ta réponse précédente :\n" : "") + (m["content"] ?? "")
+    }.joined(separator: "\n\n")
+    var req = URLRequest(url: bridgeURL.appendingPathComponent("claude"))
     req.httpMethod = "POST"
-    req.timeoutInterval = 180
-    req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
-    req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+    req.timeoutInterval = 300
     req.setValue("application/json", forHTTPHeaderField: "content-type")
-    req.httpBody = try JSONSerialization.data(withJSONObject: [
-        "model": model, "max_tokens": 8192, "system": system, "messages": messages,
-    ] as [String: Any])
-    let (data, response) = try await URLSession.shared.data(for: req)
+    req.httpBody = try JSONSerialization.data(withJSONObject: ["system": system, "prompt": prompt, "model": model])
+    let data: Data, response: URLResponse
+    do { (data, response) = try await URLSession.shared.data(for: req) }
+    catch { trace("bridge unreachable: \(error)"); throw AutoEditError.noBridge }
     let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    if (response as? HTTPURLResponse)?.statusCode != 200 {
-        let message = ((json?["error"] as? [String: Any])?["message"] as? String) ?? "HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)"
-        throw AutoEditError.api(message)
+    guard (response as? HTTPURLResponse)?.statusCode == 200, let text = json?["text"] as? String else {
+        throw AutoEditError.api(json?["error"] as? String ?? "HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
     }
-    guard let content = json?["content"] as? [[String: Any]],
-          let text = content.first(where: { $0["type"] as? String == "text" })?["text"] as? String
-    else { throw AutoEditError.badAnswer }
     return text
 }
 
@@ -393,9 +395,9 @@ func scriptedPlan(ids: [Int], phrases: [Phrase], profile: AudioProfile, settings
                    keptSeconds: Double(kept) / fps)
 }
 
-func buildAutoEdit(phrases: [Phrase], profile: AudioProfile, target: Double?, apiKey: String,
+func buildAutoEdit(phrases: [Phrase], profile: AudioProfile, target: Double?, model: String,
                    maxPause: Double) async throws -> AutoResult {
-    let (ids, note, hesitations) = try await chooseKeptPhrases(phrases, target: target, apiKey: apiKey) { ids in
+    let (ids, note, hesitations) = try await chooseKeptPhrases(phrases, target: target, model: model) { ids in
         autoPlan(ids: ids, phrases: phrases, profile: profile, maxPause: maxPause).keptSeconds
     }
     var marked = phrases

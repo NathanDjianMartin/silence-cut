@@ -19,13 +19,21 @@ final class PanelModel: ObservableObject {
     @Published var progress = 0.0
     @Published var mode = EditMode.silences
     @Published var targetSeconds = 60.0
-    @Published var apiKey = UserDefaults.standard.string(forKey: "anthropicKey") ?? "" {
-        didSet { UserDefaults.standard.set(apiKey, forKey: "anthropicKey") }
+    /// Model alias passed to `claude --model` (the subscription's quota is used, no API key).
+    @Published var model = UserDefaults.standard.string(forKey: "claudeModel") ?? "sonnet" {
+        didSet { UserDefaults.standard.set(model, forKey: "claudeModel") }
     }
+    @Published var bridgeOK: Bool?            // nil = not checked yet
     @Published var phrases: [Phrase]?
     @Published var auto: AutoResult?          // "Montage auto" tab
     @Published var useTarget = true
-    @Published var scriptedAI = false         // "IA" option of the Silences tab
+    /// "IA" option of the Silences tab: on by default, so a dropped clip gets its silences cut, then its bad takes removed.
+    @Published var scriptedAI = UserDefaults.standard.object(forKey: "scriptedAI") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(scriptedAI, forKey: "scriptedAI")
+            if scriptedAI, scripted == nil, profile != nil, !busy { generate(scripted: true) }
+        }
+    }
     @Published var scripted: AutoResult?
     @Published var showSettings = false
 
@@ -42,7 +50,7 @@ final class PanelModel: ObservableObject {
     var activePlan: CutPlan? {
         switch mode {
         case .auto: return auto?.plan
-        case .silences: return scriptedAI ? scriptedPlan : plan
+        case .silences: return scriptedAI ? (scriptedPlan ?? (busy ? nil : plan)) : plan
         }
     }
 
@@ -65,7 +73,14 @@ final class PanelModel: ObservableObject {
     private static let bookmarksKey = "accessBookmarks"
     private var accessed: [URL] = []
 
-    init() { restoreAccess() }
+    init() {
+        restoreAccess()
+        checkBridge()
+    }
+
+    func checkBridge() {
+        Task { bridgeOK = await bridgeReady() }
+    }
 
     /// Re-opens the folders the user already authorised (security-scoped bookmarks survive relaunches).
     private func restoreAccess() {
@@ -126,6 +141,8 @@ final class PanelModel: ObservableObject {
                 status = "Erreur : \(error.localizedDescription)"
             }
             busy = false
+            // Silences are shown at once; the AI then removes the bad takes on its own.
+            if profile != nil, mode == .silences, scriptedAI { generate(scripted: true) }
         }
     }
 
@@ -179,19 +196,16 @@ final class PanelModel: ObservableObject {
     /// `scripted`: Silences tab with IA on -> only duplicates / failed takes removed. Otherwise the "Montage auto" tab.
     func generate(scripted isScripted: Bool) {
         guard let profile, let file else { return }
-        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            status = AutoEditError.noKey.localizedDescription
-            showSettings = true
-            return
-        }
         busy = true
         progress = 0
         if isScripted { scripted = nil } else { auto = nil }
         let target: Double? = (isScripted || !useTarget) ? nil : targetSeconds
         let maxPause = settings.minDuration
+        let model = self.model
         Task {
             do {
+                bridgeOK = await bridgeReady()
+                guard bridgeOK == true else { throw AutoEditError.noBridge }
                 var phrases = self.phrases
                 if phrases == nil {
                     status = "Extraction de l'audio…"
@@ -203,10 +217,10 @@ final class PanelModel: ObservableObject {
                     }
                     self.phrases = phrases
                 }
-                status = "L'IA construit le montage…"
+                status = isScripted ? "Claude repère les prises ratées…" : "Claude construit le montage…"
                 progress = 0.9
                 let result = try await buildAutoEdit(phrases: phrases!, profile: profile, target: target,
-                                                     apiKey: key, maxPause: maxPause)
+                                                     model: model, maxPause: maxPause)
                 if isScripted { scripted = result } else { auto = result }
                 progress = 1
                 status = ""
@@ -241,19 +255,19 @@ func clock(_ seconds: Double) -> String {
     return String(format: "%d:%02d.%d", s / 60, s % 60, Int((seconds - Double(s)) * 10))
 }
 
-/// Whole clip as a bar: blue = kept, red = removed.
+/// Whole clip as a bar: blue = kept, red = removed (silences and bad takes).
 struct CutStrip: View {
     let profile: AudioProfile
     let plan: CutPlan
 
     var body: some View {
         Canvas { ctx, size in
-            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.accentColor.opacity(0.55)))
+            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.red))
             let total = Double(profile.totalFrames)
-            for seg in plan.segments where seg.silent {
+            for seg in plan.segments where !seg.silent {
                 let x = Double(seg.start) / total * size.width
                 let w = max(Double(seg.end - seg.start) / total * size.width, 1)
-                ctx.fill(Path(CGRect(x: x, y: 0, width: w, height: size.height)), with: .color(.red))
+                ctx.fill(Path(CGRect(x: x, y: 0, width: w, height: size.height)), with: .color(.accentColor))
             }
         }
         .frame(height: 28)
@@ -367,7 +381,7 @@ struct PanelView: View {
         .frame(minWidth: 320, minHeight: 460)
         .overlay(alignment: .topTrailing) {
             Button { model.showSettings.toggle() } label: {
-                Image(systemName: model.apiKey.isEmpty ? "gearshape.trianglebadge.exclamationmark" : "gearshape")
+                Image(systemName: model.bridgeOK == false ? "gearshape.trianglebadge.exclamationmark" : "gearshape")
             }
             .buttonStyle(.borderless)
             .padding(10)
@@ -383,15 +397,19 @@ struct SettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Réglages").font(.headline)
-            SecureField("Clé API Anthropic (sk-ant-…)", text: $model.apiKey)
-                .textFieldStyle(.roundedBorder)
-            if model.apiKey.isEmpty {
-                Text("Collez votre clé une seule fois : elle est enregistrée sur ce Mac et réutilisée à chaque lancement.")
-            } else {
-                Label("Clé enregistrée", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                Button("Supprimer la clé", role: .destructive) { model.apiKey = "" }
+            switch model.bridgeOK {
+            case true?: Label("Claude connecté (abonnement)", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            case false?:
+                Label("Relais Claude injoignable", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text("Lancez Extension/install.sh une fois, puis vérifiez que la commande claude marche dans le Terminal.")
+            case nil: ProgressView().controlSize(.small)
             }
-            Text("La transcription reste sur ce Mac. Seul le texte du rush est envoyé à l'API Anthropic.")
+            Button("Revérifier") { model.checkBridge() }
+            Picker("Modèle", selection: $model.model) {
+                Text("Sonnet").tag("sonnet")
+                Text("Opus").tag("opus")
+            }
+            Text("La transcription reste sur ce Mac. Seul le texte du rush part à Claude, via la commande claude.")
                 .foregroundStyle(.secondary)
         }
         .font(.caption)
@@ -406,7 +424,7 @@ extension PanelView {
         Section {
             Toggle("IA : retirer doublons et prises ratées", isOn: $model.scriptedAI)
             if model.scriptedAI {
-                Text("Pour un contenu scripté où vous vous êtes repris. Garde l'ordre et tout le reste ; les silences sont aussi coupés.")
+                Text("Coupe les silences, puis Claude retire les répétitions et les prises ratées. Garde l'ordre et tout le reste.")
                     .font(.caption).foregroundStyle(.secondary)
                 Button(model.scripted == nil ? "Analyser avec l'IA" : "Relancer l'IA") { model.generate(scripted: true) }
                     .disabled(model.busy)
@@ -416,8 +434,8 @@ extension PanelView {
 
         Section("Réglages des silences") { silenceSliders() }
 
-        if model.scriptedAI {
-            if let scripted = model.scripted { aiPreview(scripted, profile, target: nil, plan: model.scriptedPlan) }
+        if model.scriptedAI, let scripted = model.scripted {
+            aiPreview(scripted, profile, target: nil, plan: model.scriptedPlan)
         } else {
             plainSilenceSections(profile, plan)
         }
@@ -483,7 +501,10 @@ extension PanelView {
     @ViewBuilder
     func aiPreview(_ auto: AutoResult, _ profile: AudioProfile, target: Double?, plan: CutPlan? = nil) -> some View {
         let shown = plan ?? auto.plan
+        let kept = Set(auto.ids)
+        let removed = auto.phrases.filter { !kept.contains($0.id) }
         Section("Aperçu du montage") {
+                CutStrip(profile: profile, plan: shown)
                 Text(target.map { String(format: "%@ obtenus pour %@ demandés · %d clips", clock(shown.keptSeconds), clock($0), shown.segments.count) }
                      ?? String(format: "%@ → %@ · %d clips", clock(profile.duration), clock(shown.keptSeconds), shown.segments.count))
                     .font(.callout)
@@ -500,6 +521,22 @@ extension PanelView {
                 if auto.kept.count > 8 {
                     Text("+ \(auto.kept.count - 8) autres phrases").font(.caption).foregroundStyle(.secondary)
                 }
+        }
+        if target == nil, !removed.isEmpty {
+            Section("Prises retirées (\(removed.count))") {
+                ForEach(removed.prefix(12), id: \.id) { p in
+                    HStack(alignment: .top) {
+                        Text(p.text).strikethrough().lineLimit(2)
+                        Spacer(minLength: 4)
+                        Text(clock(p.start)).monospacedDigit()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                if removed.count > 12 {
+                    Text("+ \(removed.count - 12) autres").font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
     }
 }
