@@ -51,6 +51,22 @@ final class PanelModel: ObservableObject {
         didSet { UserDefaults.standard.set(cutCamera, forKey: "cutCamera") }
     }
     @Published var showSettings = false
+    /// Text the person was meant to say, pasted by the user. Saved per clip. With it, Claude removes what is not in it.
+    @Published var script = ""
+    @Published var scriptUsed: String?        // script the current AI result was built with
+    var scriptChanged: Bool { (scripted ?? auto) != nil && script.trimmingCharacters(in: .whitespacesAndNewlines) != (scriptUsed ?? "") }
+
+    private static let scriptsKey = "scripts"
+    private func savedScript(for url: URL) -> String {
+        (UserDefaults.standard.dictionary(forKey: Self.scriptsKey) as? [String: String])?[url.path] ?? ""
+    }
+    private func saveScript() {
+        guard let file else { return }
+        var all = UserDefaults.standard.dictionary(forKey: Self.scriptsKey) as? [String: String] ?? [:]
+        let text = script.trimmingCharacters(in: .whitespacesAndNewlines)
+        all[file.path] = text.isEmpty ? nil : text
+        UserDefaults.standard.set(all, forKey: Self.scriptsKey)
+    }
 
     /// Recomputed from the cached audio levels, so sliders react instantly.
     var plan: CutPlan? { profile.map { makePlan($0, settings) } }
@@ -149,6 +165,7 @@ final class PanelModel: ObservableObject {
             }
         }
         file = url
+        script = savedScript(for: url)
         profile = nil
         phrases = nil
         auto = nil
@@ -219,7 +236,7 @@ final class PanelModel: ObservableObject {
         return true
     }
 
-    /// `scripted`: Silences tab with IA on -> only duplicates / failed takes removed. Otherwise the "Montage auto" tab.
+    /// `scripted`: Silences tab with IA on -> duplicates and off-script removed. Otherwise the "Montage auto" tab.
     func generate(scripted isScripted: Bool) {
         guard let profile, let file else { return }
         busy = true
@@ -228,6 +245,8 @@ final class PanelModel: ObservableObject {
         let target: Double? = (isScripted || !useTarget) ? nil : targetSeconds
         let maxPause = settings.minDuration
         let model = self.model
+        saveScript()
+        let script = self.script.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
             do {
                 bridgeOK = await bridgeReady()
@@ -245,11 +264,13 @@ final class PanelModel: ObservableObject {
                     phrases = try measureVoices(phrases!, audio: caf)
                     self.phrases = phrases
                 }
-                status = isScripted ? "Claude repère les prises en double…" : "Claude construit le montage…"
+                status = isScripted ? (script.isEmpty ? "Claude repère les doublons…" : "Claude compare au script…")
+                    : "Claude construit le montage…"
                 progress = 0.9
                 let result = try await buildAutoEdit(phrases: phrases!, profile: profile, target: target,
-                                                     model: model, maxPause: maxPause)
+                                                     script: script.isEmpty ? nil : script, model: model, maxPause: maxPause)
                 if isScripted { scripted = result } else { auto = result; autoTarget = target }
+                scriptUsed = script
                 progress = 1
                 status = ""
             } catch {
@@ -353,6 +374,7 @@ struct PanelView: View {
     @State private var targeted = false
     @State private var showDetail = false
     @State private var showSilenceSettings = false
+    @State private var showScript = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -438,7 +460,27 @@ struct PanelView: View {
         Section("Coupes") {
             row("Silences", seconds(model.removedBySilences))
             Toggle(isOn: $model.scriptedAI) {
-                row("Prises en double", model.mode == .silences ? seconds(model.removedByTakes) : "")
+                row("Doublons et hors-script", model.mode == .silences ? seconds(model.removedByTakes) : "")
+            }
+            if model.scriptedAI {
+                DisclosureGroup(isExpanded: $showScript) {
+                    TextEditor(text: $model.script)
+                        .font(.callout)
+                        .frame(minHeight: 110)
+                        .scrollContentBackground(.hidden)
+                        .padding(4)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+                    if model.scriptChanged, !model.busy {
+                        Button("Refaire avec ce script") { model.generate(scripted: model.mode == .silences) }
+                    }
+                } label: {
+                    HStack {
+                        Text("Script")
+                        Spacer()
+                        Text(model.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "à coller" : "collé")
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             Toggle(isOn: $model.cutCamera) {
                 row("Caméraman", model.mode == .silences && model.cutCamera ? seconds(model.removedByCamera) : "")
@@ -497,7 +539,7 @@ struct PanelView: View {
         if takes.isEmpty && (camera.isEmpty || !cut) {
             Text("Rien d'autre que les silences.").font(.caption).foregroundStyle(.secondary)
         }
-        ForEach(takes, id: \.id) { p in removedLine(p.text, p.start, tag: "Prise") }
+        ForEach(takes, id: \.id) { p in removedLine(p.text, p.start, tag: r.offScript.contains(p.id) ? "Hors script" : "Doublon") }
         if cut {
             ForEach(camera, id: \.id) { p in
                 let words = r.camera.contains(p.id) ? p.text
