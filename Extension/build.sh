@@ -23,7 +23,7 @@ swiftc -O -target arm64-apple-macos26.0 -application-extension -parse-as-library
   -framework ProExtensionHost -framework Speech -import-objc-header Bridging-Header.h -Xcc -I"$SDK/usr/include" \
   -o "$APPEX/Contents/MacOS/SilenceCutExt" Sources/*.swift
 cp Extension.plist "$APPEX/Contents/Info.plist"
-mkdir -p "$APPEX/Contents/Resources" && cp Assets/AppIcon.icns "$APPEX/Contents/Resources/"
+mkdir -p "$APPEX/Contents/Resources" && cp Assets/ExtensionIcon.icns "$APPEX/Contents/Resources/"
 
 IDENTITY="${IDENTITY:--}"
 codesign --force --sign "$IDENTITY" --entitlements Extension.entitlements "$APPEX"

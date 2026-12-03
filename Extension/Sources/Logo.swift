@@ -25,11 +25,18 @@ enum Logo {
         }
     }
 
-    private static func drawMark(in r: CGRect) {
+    /// White mark on a transparent background, the style Final Cut uses for its extension menu (like Frame.io).
+    static func drawGlyph(in rect: CGRect) {
+        let s = min(rect.width, rect.height)
+        let box = CGRect(x: rect.midX - s / 2, y: rect.midY - s / 2, width: s, height: s)
+        drawMark(in: box.insetBy(dx: s * 0.04, dy: s * 0.16), color: .white)
+    }
+
+    private static func drawMark(in r: CGRect, color: NSColor = gold) {
         let slots = CGFloat(left.count + right.count) + 2.2      // the gap takes 2.2 bar slots
         let step = r.width / slots
         let bar = step * 0.56
-        gold.setFill()
+        color.setFill()
         func drawBar(_ i: CGFloat, _ h: CGFloat) {
             let height = max(r.height * h, bar)
             let x = r.minX + i * step + (step - bar) / 2
@@ -43,7 +50,7 @@ enum Logo {
         let gapStart = r.minX + CGFloat(left.count) * step + step * 0.15
         let gapEnd = r.minX + (CGFloat(left.count) + 2.2) * step - step * 0.15
         let line = max(step * 0.12, 1)
-        gold.withAlphaComponent(0.55).setFill()
+        color.withAlphaComponent(0.55).setFill()
         for x in [gapStart, gapEnd] {
             NSBezierPath(rect: CGRect(x: x - line / 2, y: r.minY, width: line, height: r.height)).fill()
         }
