@@ -6,7 +6,7 @@ import Network
 // runs `claude -p` for it, so the AI uses the Claude subscription instead of an API key.
 //
 //   GET  /health -> {"ok":true,"claude":"/path/to/claude"}
-//   POST /claude {"system": "...", "prompt": "...", "model": "sonnet"} -> {"text": "..."} or {"error": "..."}
+//   POST /claude {"system": "...", "prompt": "...", "model": "opus", "effort": "medium"} -> {"text": "..."} or {"error": "..."}
 
 let port: NWEndpoint.Port = 47821
 let queue = DispatchQueue(label: "bridge", attributes: .concurrent)
@@ -33,7 +33,7 @@ func findClaude() -> String? {
 }
 
 /// Runs one non-interactive Claude turn: no tools, no MCP, no settings, no saved session, from an empty folder.
-func runClaude(system: String, prompt: String, model: String) -> (text: String?, error: String?) {
+func runClaude(system: String, prompt: String, model: String, effort: String) -> (text: String?, error: String?) {
     guard let claude = findClaude() else { return (nil, "Commande claude introuvable sur ce Mac.") }
     let work = FileManager.default.temporaryDirectory.appendingPathComponent("silencecut-bridge")
     try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
@@ -41,7 +41,7 @@ func runClaude(system: String, prompt: String, model: String) -> (text: String?,
     let p = Process()
     p.executableURL = URL(fileURLWithPath: claude)
     p.currentDirectoryURL = work
-    p.arguments = ["-p", "--model", model, "--system-prompt", system, "--tools", "", "--strict-mcp-config",
+    p.arguments = ["-p", "--model", model, "--effort", effort, "--system-prompt", system, "--tools", "", "--strict-mcp-config",
                    "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence",
                    "--output-format", "json"]
     var env = ProcessInfo.processInfo.environment
@@ -113,11 +113,12 @@ func handle(_ c: NWConnection, _ buffer: Data = Data()) {
             guard let json = try? JSONSerialization.jsonObject(with: Data(body.prefix(length))) as? [String: Any],
                   let prompt = json["prompt"] as? String else { respond(c, 400, ["error": "JSON invalide"]); return }
             let system = json["system"] as? String ?? ""
-            let model = json["model"] as? String ?? "sonnet"
+            let model = json["model"] as? String ?? "opus"
+            let effort = json["effort"] as? String ?? "medium"
             queue.async {
                 let started = Date()
-                let r = runClaude(system: system, prompt: prompt, model: model)
-                log("claude \(model) \(prompt.count) chars -> \(r.error == nil ? "ok" : "error") in \(Int(Date().timeIntervalSince(started))) s")
+                let r = runClaude(system: system, prompt: prompt, model: model, effort: effort)
+                log("claude \(model)/\(effort) \(prompt.count) chars -> \(r.error == nil ? "ok" : "error") in \(Int(Date().timeIntervalSince(started))) s")
                 if let text = r.text { respond(c, 200, ["text": text]) } else { respond(c, 502, ["error": r.error ?? "?"]) }
             }
         default:

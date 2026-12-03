@@ -2,11 +2,11 @@ import Foundation
 
 // Pipeline check without Final Cut: silences, transcription, then Claude through the bridge.
 // swiftc -O -parse-as-library -target arm64-apple-macos26.0 -framework Speech -o /tmp/sctest Sources/AutoEdit.swift Sources/SilenceCore.swift Tests/Main.swift
-// /tmp/sctest <rush> [sonnet|opus]
+// /tmp/sctest <rush> [opus|sonnet]
 @main struct CoreTest {
     static func main() async throws {
         let url = URL(fileURLWithPath: CommandLine.arguments[1])
-        let model = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "sonnet"
+        let model = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "opus"
         let profile = try await analyze(url: url)
         let silences = makePlan(profile, SilenceSettings())
         print(String(format: "durée %.1f s · silences seuls : %.1f s gardées", profile.duration, silences.keptSeconds))

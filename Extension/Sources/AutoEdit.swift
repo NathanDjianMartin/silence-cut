@@ -365,7 +365,7 @@ private func callClaude(system: String, messages: [[String: String]], model: Str
     req.httpMethod = "POST"
     req.timeoutInterval = 300
     req.setValue("application/json", forHTTPHeaderField: "content-type")
-    req.httpBody = try JSONSerialization.data(withJSONObject: ["system": system, "prompt": prompt, "model": model])
+    req.httpBody = try JSONSerialization.data(withJSONObject: ["system": system, "prompt": prompt, "model": model, "effort": "medium"])
     let data: Data, response: URLResponse
     do { (data, response) = try await URLSession.shared.data(for: req) }
     catch { trace("bridge unreachable: \(error)"); throw AutoEditError.noBridge }

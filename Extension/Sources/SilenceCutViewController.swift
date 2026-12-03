@@ -19,10 +19,8 @@ final class PanelModel: ObservableObject {
     @Published var progress = 0.0
     @Published var targetSeconds = 60.0
     @Published var autoTarget: Double?        // target the current "auto" result was built for
-    /// Model alias passed to `claude --model` (the subscription's quota is used, no API key).
-    @Published var model = UserDefaults.standard.string(forKey: "claudeModel") ?? "sonnet" {
-        didSet { UserDefaults.standard.set(model, forKey: "claudeModel") }
-    }
+    /// Model alias passed to `claude --model` (the subscription's quota is used, no API key), always at medium effort.
+    let model = "opus"
     @Published var bridgeOK: Bool?            // nil = not checked yet
     @Published var phrases: [Phrase]?
     @Published var auto: AutoResult?          // "Montage auto" tab
@@ -354,7 +352,6 @@ struct PanelView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Image(nsImage: Logo.image(size: 26, tile: true)).resizable().frame(width: 26, height: 26)
             Text("SilenceCut").font(.headline)
             Spacer()
             Button { model.showSettings.toggle() } label: {
@@ -576,10 +573,6 @@ struct SettingsView: View {
             case nil: ProgressView().controlSize(.small)
             }
             Button("Revérifier") { model.checkBridge() }
-            Picker("Modèle", selection: $model.model) {
-                Text("Sonnet").tag("sonnet")
-                Text("Opus").tag("opus")
-            }
             Text("La transcription reste sur ce Mac. Seul le texte du rush part à Claude, via la commande claude.")
                 .foregroundStyle(.secondary)
         }
