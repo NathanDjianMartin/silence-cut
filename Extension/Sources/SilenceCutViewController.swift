@@ -352,7 +352,6 @@ struct PanelView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Text("SilenceCut").font(.headline)
             Spacer()
             Button { model.showSettings.toggle() } label: {
                 Image(systemName: model.bridgeOK == false ? "exclamationmark.triangle" : "gearshape")
