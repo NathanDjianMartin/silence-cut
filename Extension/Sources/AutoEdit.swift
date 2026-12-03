@@ -27,7 +27,8 @@ struct AutoResult {
     var total: Double
     var note: String
     var camera: Set<Int> = []   // phrases said by the camera operator (removed when "Couper le caméraman" is on)
-    var offScript: Set<Int> = []   // phrases removed because they are not in the script (or are talk about the shoot)
+    var offScript: Set<Int> = []   // phrases removed because they are not part of the message (talk about the shoot, asides)
+    var doubts: [Int: String] = [:]   // phrases Claude is unsure about -> reason, shown as a warning
 
     /// Kept phrase ids, minus the camera operator's phrases when asked.
     func ids(cuttingCamera cut: Bool) -> [Int] { cut ? ids.filter { !camera.contains($0) } : ids }
@@ -175,30 +176,33 @@ private func fmt(_ s: Double) -> String { String(format: "%.1f", s) }
 
 /// Asks Claude which phrases to keep. With a target duration it picks/reorders to approach it (and is nudged if the total
 /// misses); without one it only removes duplicates and failed takes, keeping everything else in order.
-func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, script: String? = nil, model: String,
+func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, model: String,
                        totalFor: ([Int]) -> Double) async throws -> Choice {
-    let script = script?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
     let listing = phrases.enumerated().map { i, p in
         let pause = i > 0 ? p.start - phrases[i - 1].end : p.start
         let unfinished = p.text.last.map { !".?!…".contains($0) } ?? true
         return "\(p.id) | \(fmt(p.duration)) s | pause avant \(fmt(pause)) s | \(voiceHint(p)) | \(unfinished ? "[sans ponctuation finale] " : "")\(indexed(p))"
     }.joined(separator: "\n")
-    let scriptBlock = script.map { "Script prévu (le texte que la personne devait dire) :\n\($0)\n\n" } ?? ""
-    var messages: [[String: String]] = [["role": "user", "content": "\(scriptBlock)Transcription :\n\(listing)"]]
+    var messages: [[String: String]] = [["role": "user", "content": "Transcription :\n\(listing)"]]
 
-    let scriptRule = """
-        Hors-script : on te donne le script prévu. Chaque segment de la personne filmée qui correspond à une phrase du \
-        script (même avec quelques mots changés, dans un autre ordre, ou mal transcrits) est GARDÉ (une seule prise par \
-        passage, voir les doublons). Un segment qui ne correspond à aucune phrase du script est hors-script : remarque sur \
-        le tournage (« attends », « je reprends », « j'ai oublié », « c'est bon ? »), juron ou rire après une erreur, \
-        ajout improvisé, digression. Retire-le et donne son id sous "hors_script". Ne marque jamais hors-script un segment \
-        qui reprend une phrase du script.
+    let offScriptRule = """
+        Hors-script : on ne te donne pas le script, retrouve-le. Lis tout le rush, déduis-en le sujet et le message que \
+        la personne filmée adresse au spectateur de la vidéo : c'est le script, ce qui doit rester. Est hors-script tout \
+        ce qui ne fait pas partie de ce message :
+        - les remarques sur le tournage (« attends », « je reprends », « j'ai oublié ma phrase », « c'est bon ? », \
+          « on la refait ») ;
+        - les réactions à une erreur (juron, rire, « bon, c'est pas grave ») ;
+        - ce qui est dit au caméraman et pas au spectateur, avant ou après le message (« ça me dérange pas », « t'es prêt ? ») ;
+        - les apartés et digressions qui sortent du sujet.
+        Un ajout dit au spectateur qui sert le sujet (un exemple, une précision, une anecdote sur le sujet) fait partie \
+        du message, même s'il paraît improvisé : garde-le. Donne les ids hors-script sous "hors_script".
         """
-    let noScriptRule = """
-        Hors-script : tu n'as pas le script. Retire seulement les segments où la personne parle du tournage lui-même et \
-        pas du sujet : « attends », « je reprends », « je recommence », « j'ai oublié ma phrase », « c'est bon ? », juron ou \
-        rire après une erreur. Donne leurs ids sous "hors_script". Une phrase qui parle du sujet est gardée, même si elle \
-        te semble improvisée.
+    let doubtRule = """
+        Doutes : signale sous "doutes" seulement les segments où tu hésites vraiment entre garder et retirer et où tu \
+        pourrais te tromper, par exemple une phrase qui pourrait être un ajout improvisé hors du texte prévu, ou une phrase \
+        dont tu ne sais pas qui la dit. Dans ce cas fais le choix le plus prudent (garder plutôt que retirer). Format : \
+        [{"id":id du segment,"raison":"moins de 12 mots"}]. Pas de doute quand tu as tranché avec une bonne raison \
+        (une mesure de voix contredite par le sens, une ponctuation manquante) : la plupart des rushs n'en ont aucun.
         """
 
     guard let target else {
@@ -217,9 +221,10 @@ func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, script: String? = n
         - une phrase coupée en plein milieu puis reprise depuis le début.
         Deux phrases qui parlent du même sujet avec des mots différents ne sont pas des doublons.
 
-        \(script == nil ? noScriptRule : scriptRule)
+        \(offScriptRule)
+        Tout le reste est GARDÉ, même si ça te semble mal dit, hésitant ou inachevé.
 
-        Tout le reste est GARDÉ, même si ça te semble mal dit, hésitant ou inachevé. En cas de doute, garde.
+        \(doubtRule)
 
         Quand un passage est dit plusieurs fois, garde la dernière prise complète (si la toute dernière est elle-même \
         coupée, garde la précédente complète) et retire les autres en entier. Une prise peut s'étendre sur plusieurs \
@@ -244,17 +249,18 @@ func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, script: String? = n
         Mets dans "keep" la meilleure prise de chaque passage des DEUX voix ; le caméraman est retiré ensuite grâce à "camera".
 
         Réponds uniquement par un objet JSON, dans cet ordre :
-        {"doublons":[{"retire":[ids des prises retirées],"redit_par":[ids de la prise gardée]}],"hors_script":[ids],
+        {"sujet":"le sujet du rush et son message en une phrase","doublons":[{"retire":[ids des prises retirées],"redit_par":[ids de la prise gardée]}],"hors_script":[ids],
          "keep":[tous les ids gardés, dans l'ordre],"hesitations":[[id,index],...],"camera":[ids],"camera_mots":[[id,index],...],
-         "note":"une phrase résumant ce que tu as retiré"}
+         "doutes":[{"id":id,"raison":"..."}],"note":"une phrase résumant ce que tu as retiré"}
         Tout segment absent de "keep" doit apparaître soit dans "retire" avec la prise qui le redit, soit dans "hors_script".
         """
         let reply = try await callClaude(system: system, messages: messages, model: model)
         guard let parsed = parseKeep(reply, valid: phrases.count) else { throw AutoEditError.badAnswer }
         var choice = parsed
-        let checked = checkRemovals(parsed, reply: reply, phrases, script: script)
+        let checked = checkRemovals(parsed, reply: reply, phrases)
         choice.ids = dropRestarts(checked.ids, phrases)
         choice.offScript = checked.offScript
+        for (id, why) in checked.doubts where choice.doubts[id] == nil { choice.doubts[id] = why }
         return choice
     }
 
@@ -272,7 +278,6 @@ func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, script: String? = n
       d'hésitation, tics sans valeur, premier mot d'une répétition bégayée). Chaque mot est précédé de son index entre crochets ; \
       donne-les sous "hesitations" : [[id de la phrase, index du mot], ...].
     - Ne garde jamais une phrase du caméraman : le montage ne contient que la personne filmée.
-    - Si on te donne le script prévu, ne garde que des phrases du script (une prise de chacune) et retire tout le hors-script.
     Deux voix : le rush est filmé par un caméraman qui parle parfois (questions, relances, consignes comme « vas-y », \
     « c'est bon », « on la refait », réactions, rires). Chaque segment porte un indice de voix mesuré sur l'audio : \
     voix A = la voix qui parle le plus, voix B = l'autre, avec le niveau en dB et la hauteur en Hz. Derrière la caméra, \
@@ -283,8 +288,9 @@ func chooseKeptPhrases(_ phrases: [Phrase], target: Double?, script: String? = n
     En cas de doute, ne marque pas : couper la personne filmée est bien pire que laisser une phrase du caméraman. Donne sous "camera" les ids des segments dits par \
     le caméraman. Si un segment mélange les deux voix, donne sous "camera_mots" [[id, index du mot], ...] les mots du \
     caméraman et ne mets pas ce segment dans "camera".
+    \(doubtRule)
     Réponds uniquement par un objet JSON : {"keep":[ids dans l'ordre final],"hesitations":[[id,index],...],"camera":[ids],\
-    "camera_mots":[[id,index],...],"note":"une phrase expliquant tes choix"}
+    "camera_mots":[[id,index],...],"doutes":[{"id":id,"raison":"..."}],"note":"une phrase expliquant tes choix"}
     """
 
     var best: (choice: Choice, error: Double)?
@@ -312,10 +318,7 @@ struct Choice {
     var camera: Set<Int>
     var cameraWords: [(Int, Int)]
     var offScript: Set<Int> = []
-}
-
-extension String {
-    var nilIfEmpty: String? { isEmpty ? nil : self }
+    var doubts: [Int: String] = [:]   // segment id -> why Claude hesitates
 }
 
 private func parseKeep(_ text: String, valid count: Int) -> Choice? {
@@ -332,8 +335,13 @@ private func parseKeep(_ text: String, valid count: Int) -> Choice? {
         }
     }
     let camera = Set((json["camera"] as? [Any] ?? []).compactMap { ($0 as? Int) ?? Int("\($0)") }.filter { $0 >= 0 && $0 < count })
+    var doubts: [Int: String] = [:]
+    for d in json["doutes"] as? [[String: Any]] ?? [] {
+        if let id = (d["id"] as? Int) ?? Int("\(d["id"] ?? "")"), id >= 0, id < count { doubts[id] = d["raison"] as? String ?? "" }
+    }
+    if let sujet = json["sujet"] as? String { trace("sujet: \(sujet)") }
     return ids.isEmpty ? nil : Choice(ids: ids, note: json["note"] as? String ?? "", hesitations: pairs("hesitations"),
-                                      camera: camera, cameraWords: pairs("camera_mots"))
+                                      camera: camera, cameraWords: pairs("camera_mots"), doubts: doubts)
 }
 
 /// URL of the bridge agent (Bridge/main.swift) that runs `claude -p` outside the sandbox.
@@ -373,26 +381,12 @@ private func contentWords(_ text: String) -> [String] {
         .map(String.init).filter { $0.count >= 3 }
 }
 
-/// Common French words that say nothing about which script line a segment comes from.
-private let stopWords: Set<String> = ["les", "des", "une", "est", "que", "qui", "pas", "pour", "dans", "avec", "mais", "sur",
-    "par", "plus", "tout", "tous", "son", "ses", "mes", "tes", "vos", "nos", "leur", "aux", "ont", "ça", "cette", "ces",
-    "c'est", "j'ai", "on", "vous", "nous", "elle", "ils", "elles", "être", "avoir", "fait", "faire", "très", "bien",
-    "alors", "donc", "aussi", "comme", "quand", "voilà", "bon", "ben", "bah", "euh", "heu", "hum", "oui", "non"]
-
-private func keyWords(_ text: String) -> [String] { contentWords(text).filter { !stopWords.contains($0) } }
-
-/// Share of the segment's key words found in the script (1 = every word of the segment is in the script).
-private func scriptCoverage(_ p: Phrase, _ script: Set<String>) -> Double {
-    let words = keyWords(p.text)
-    guard !words.isEmpty else { return 0 }
-    return Double(words.filter { script.contains($0) }.count) / Double(words.count)
-}
-
 /// Safety net for the Silences tab. A segment stays removed only when:
 /// - it is a duplicate: Claude names the later, kept take that says it again, and that take really repeats its words;
-/// - or it is off-script: with a script, most of its words are not in the script; without one, it is a short remark.
+/// - or Claude lists it as off-script. A long off-script segment (more than 20 words) is removed but flagged as a doubt.
 /// Everything else is put back, in order.
-private func checkRemovals(_ c: Choice, reply: String, _ phrases: [Phrase], script: String?) -> (ids: [Int], offScript: Set<Int>) {
+private func checkRemovals(_ c: Choice, reply: String, _ phrases: [Phrase])
+    -> (ids: [Int], offScript: Set<Int>, doubts: [Int: String]) {
     var redoneBy: [Int: [Int]] = [:]
     var claimedOff = Set<Int>()
     if let a = reply.firstIndex(of: "{"), let b = reply.lastIndex(of: "}"),
@@ -405,9 +399,8 @@ private func checkRemovals(_ c: Choice, reply: String, _ phrases: [Phrase], scri
         }
         claimedOff = Set((json["hors_script"] as? [Any] ?? []).compactMap { ($0 as? Int) ?? Int("\($0)") })
     }
-    let scriptWords = script.map { Set(keyWords($0)) }
     let kept = Set(c.ids)
-    var out: [Int] = [], offScript = Set<Int>()
+    var out: [Int] = [], offScript = Set<Int>(), doubts: [Int: String] = [:]
     for p in phrases {
         if kept.contains(p.id) || c.camera.contains(p.id) { out.append(p.id); continue }
         let later = (redoneBy[p.id] ?? []).filter { $0 > p.id && kept.contains($0) }
@@ -420,21 +413,15 @@ private func checkRemovals(_ c: Choice, reply: String, _ phrases: [Phrase], scri
             continue
         }
         if claimedOff.contains(p.id) {
-            if let scriptWords {
-                let coverage = scriptCoverage(p, scriptWords)
-                if coverage < 0.6 { trace("off-script \(p.id) (\(Int(coverage * 100))% in script)"); offScript.insert(p.id); continue }
-                trace("put back \(p.id): in the script (\(Int(coverage * 100))%)")
-            } else if p.words.count <= 12 {
-                trace("off-script remark \(p.id)"); offScript.insert(p.id); continue
-            } else {
-                trace("put back \(p.id): too long for a remark without a script")
-            }
-        } else {
-            trace("put back \(p.id): not a duplicate (\(shared)/\(words.count) words in \(later))")
+            trace("off-script \(p.id)")
+            offScript.insert(p.id)
+            if p.words.count > 20 { doubts[p.id] = "Longue phrase retirée comme hors-script." }
+            continue
         }
+        trace("put back \(p.id): not a duplicate (\(shared)/\(words.count) words in \(later))")
         out.append(p.id)
     }
-    return (out, offScript)
+    return (out, offScript, doubts)
 }
 
 /// Safety net: if a kept segment is directly followed by a longer one that starts with the same words,
@@ -539,9 +526,9 @@ func scriptedPlan(ids: [Int], phrases: [Phrase], profile: AudioProfile, settings
                    keptSeconds: Double(kept) / fps)
 }
 
-func buildAutoEdit(phrases: [Phrase], profile: AudioProfile, target: Double?, script: String? = nil, model: String,
+func buildAutoEdit(phrases: [Phrase], profile: AudioProfile, target: Double?, model: String,
                    maxPause: Double) async throws -> AutoResult {
-    let c = try await chooseKeptPhrases(phrases, target: target, script: script, model: model) { ids in
+    let c = try await chooseKeptPhrases(phrases, target: target, model: model) { ids in
         autoPlan(ids: ids, phrases: phrases, profile: profile, maxPause: maxPause).keptSeconds
     }
     // Montage auto only ever keeps the person filmed; the Silences tab keeps both voices and lets the toggle decide.
@@ -555,7 +542,7 @@ func buildAutoEdit(phrases: [Phrase], profile: AudioProfile, target: Double?, sc
     }
     trace("camera: \(c.camera.sorted()) words: \(c.cameraWords.count)")
     var result = AutoResult(ids: ids, plan: CutPlan(segments: [], cuts: [], removedSeconds: 0, keptSeconds: 0), phrases: marked,
-                            kept: [], total: 0, note: c.note, camera: c.camera, offScript: c.offScript)
+                            kept: [], total: 0, note: c.note, camera: c.camera, offScript: c.offScript, doubts: c.doubts)
     let cutIDs = result.ids(cuttingCamera: true), cutPhrases = result.phrases(cuttingCamera: true)
     result.plan = autoPlan(ids: cutIDs, phrases: cutPhrases, profile: profile, maxPause: maxPause)
     result.kept = cutIDs.map { cutPhrases[$0] }

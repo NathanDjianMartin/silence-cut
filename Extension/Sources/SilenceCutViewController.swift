@@ -51,22 +51,6 @@ final class PanelModel: ObservableObject {
         didSet { UserDefaults.standard.set(cutCamera, forKey: "cutCamera") }
     }
     @Published var showSettings = false
-    /// Text the person was meant to say, pasted by the user. Saved per clip. With it, Claude removes what is not in it.
-    @Published var script = ""
-    @Published var scriptUsed: String?        // script the current AI result was built with
-    var scriptChanged: Bool { (scripted ?? auto) != nil && script.trimmingCharacters(in: .whitespacesAndNewlines) != (scriptUsed ?? "") }
-
-    private static let scriptsKey = "scripts"
-    private func savedScript(for url: URL) -> String {
-        (UserDefaults.standard.dictionary(forKey: Self.scriptsKey) as? [String: String])?[url.path] ?? ""
-    }
-    private func saveScript() {
-        guard let file else { return }
-        var all = UserDefaults.standard.dictionary(forKey: Self.scriptsKey) as? [String: String] ?? [:]
-        let text = script.trimmingCharacters(in: .whitespacesAndNewlines)
-        all[file.path] = text.isEmpty ? nil : text
-        UserDefaults.standard.set(all, forKey: Self.scriptsKey)
-    }
 
     /// Recomputed from the cached audio levels, so sliders react instantly.
     var plan: CutPlan? { profile.map { makePlan($0, settings) } }
@@ -165,7 +149,6 @@ final class PanelModel: ObservableObject {
             }
         }
         file = url
-        script = savedScript(for: url)
         profile = nil
         phrases = nil
         auto = nil
@@ -245,8 +228,6 @@ final class PanelModel: ObservableObject {
         let target: Double? = (isScripted || !useTarget) ? nil : targetSeconds
         let maxPause = settings.minDuration
         let model = self.model
-        saveScript()
-        let script = self.script.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
             do {
                 bridgeOK = await bridgeReady()
@@ -264,13 +245,11 @@ final class PanelModel: ObservableObject {
                     phrases = try measureVoices(phrases!, audio: caf)
                     self.phrases = phrases
                 }
-                status = isScripted ? (script.isEmpty ? "Claude repère les doublons…" : "Claude compare au script…")
-                    : "Claude construit le montage…"
+                status = isScripted ? "Claude repère les doublons et le hors-script…" : "Claude construit le montage…"
                 progress = 0.9
                 let result = try await buildAutoEdit(phrases: phrases!, profile: profile, target: target,
-                                                     script: script.isEmpty ? nil : script, model: model, maxPause: maxPause)
+                                                     model: model, maxPause: maxPause)
                 if isScripted { scripted = result } else { auto = result; autoTarget = target }
-                scriptUsed = script
                 progress = 1
                 status = ""
             } catch {
@@ -302,26 +281,6 @@ private func silenceCutScripted(_ ids: [Int], _ phrases: [Phrase], _ profile: Au
 func clock(_ seconds: Double) -> String {
     let s = Int(seconds)
     return String(format: "%d:%02d.%d", s / 60, s % 60, Int((seconds - Double(s)) * 10))
-}
-
-/// Whole clip as a bar: blue = kept, red = removed (silences and bad takes).
-struct CutStrip: View {
-    let profile: AudioProfile
-    let plan: CutPlan
-
-    var body: some View {
-        Canvas { ctx, size in
-            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.red))
-            let total = Double(profile.totalFrames)
-            for seg in plan.segments where !seg.silent {
-                let x = Double(seg.start) / total * size.width
-                let w = max(Double(seg.end - seg.start) / total * size.width, 1)
-                ctx.fill(Path(CGRect(x: x, y: 0, width: w, height: size.height)), with: .color(.accentColor))
-            }
-        }
-        .frame(height: 28)
-        .clipShape(RoundedRectangle(cornerRadius: 5))
-    }
 }
 
 /// Source of the drag into Final Cut's timeline: puts FCPXML on the pasteboard under Final Cut's own types.
@@ -372,9 +331,7 @@ struct DragSource: NSViewRepresentable {
 struct PanelView: View {
     @ObservedObject var model: PanelModel
     @State private var targeted = false
-    @State private var showDetail = false
     @State private var showSilenceSettings = false
-    @State private var showScript = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -462,26 +419,6 @@ struct PanelView: View {
             Toggle(isOn: $model.scriptedAI) {
                 row("Doublons et hors-script", model.mode == .silences ? seconds(model.removedByTakes) : "")
             }
-            if model.scriptedAI {
-                DisclosureGroup(isExpanded: $showScript) {
-                    TextEditor(text: $model.script)
-                        .font(.callout)
-                        .frame(minHeight: 110)
-                        .scrollContentBackground(.hidden)
-                        .padding(4)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
-                    if model.scriptChanged, !model.busy {
-                        Button("Refaire avec ce script") { model.generate(scripted: model.mode == .silences) }
-                    }
-                } label: {
-                    HStack {
-                        Text("Script")
-                        Spacer()
-                        Text(model.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "à coller" : "collé")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
             Toggle(isOn: $model.cutCamera) {
                 row("Caméraman", model.mode == .silences && model.cutCamera ? seconds(model.removedByCamera) : "")
             }
@@ -517,14 +454,15 @@ struct PanelView: View {
     @ViewBuilder private func resultSection(_ profile: AudioProfile) -> some View {
         if let plan = model.activePlan {
             Section("Résultat") {
-                CutStrip(profile: profile, plan: plan)
                 HStack(alignment: .firstTextBaseline) {
                     Text("\(clock(profile.duration)) → \(clock(plan.keptSeconds))").font(.title3.monospacedDigit())
                     Spacer()
                     Text("\(plan.segments.filter { !$0.silent }.count) clips").foregroundStyle(.secondary)
                 }
-                if let r = model.shownResult {
-                    DisclosureGroup("Ce qui est retiré", isExpanded: $showDetail) { removedList(r) }
+            }
+            if let r = model.shownResult {
+                Section("Phrases retirées") {
+                    removedList(r)
                     Button("Relancer Claude") { model.generate(scripted: model.mode == .silences) }
                         .buttonStyle(.link).disabled(model.busy)
                 }
@@ -532,32 +470,67 @@ struct PanelView: View {
         }
     }
 
-    @ViewBuilder private func removedList(_ r: AutoResult) -> some View {
-        let cut = model.mode == .auto || model.cutCamera
-        let takes = r.phrases.filter { !r.ids.contains($0.id) && !r.camera.contains($0.id) }
-        let camera = r.phrases.filter { r.camera.contains($0.id) || !$0.cameraWords.isEmpty }
-        if takes.isEmpty && (camera.isEmpty || !cut) {
-            Text("Rien d'autre que les silences.").font(.caption).foregroundStyle(.secondary)
-        }
-        ForEach(takes, id: \.id) { p in removedLine(p.text, p.start, tag: r.offScript.contains(p.id) ? "Hors script" : "Doublon") }
-        if cut {
-            ForEach(camera, id: \.id) { p in
-                let words = r.camera.contains(p.id) ? p.text
-                    : p.cameraWords.sorted().filter { $0 < p.words.count }.map { p.words[$0].text }.joined(separator: " ")
-                removedLine(words, p.start, tag: "Caméra")
-            }
-        }
+    private struct Line: Identifiable {
+        let id: Int
+        let start: Double
+        let text: String
+        let tag: String
+        let removed: Bool
+        let doubt: String?
     }
 
-    private func removedLine(_ text: String, _ start: Double, tag: String) -> some View {
-        HStack(alignment: .top, spacing: 6) {
-            Text(clock(start)).monospacedDigit().foregroundStyle(.tertiary)
-            Text(text).strikethrough().lineLimit(2)
-            Spacer(minLength: 4)
-            Text(tag).foregroundStyle(.tertiary)
+    /// Removed phrases (and kept ones Claude hesitates on), in the order of the rush.
+    private func lines(_ r: AutoResult) -> [Line] {
+        let cut = model.mode == .auto || model.cutCamera
+        let kept = Set(r.ids)
+        var out: [Line] = []
+        for p in r.phrases {
+            let doubt = r.doubts[p.id]
+            if r.camera.contains(p.id) {
+                if cut || doubt != nil {
+                    out.append(Line(id: p.id, start: p.start, text: p.text, tag: "Caméraman", removed: cut, doubt: doubt))
+                }
+            } else if !kept.contains(p.id) {
+                out.append(Line(id: p.id, start: p.start, text: p.text, tag: r.offScript.contains(p.id) ? "Hors script" : "Doublon",
+                                removed: true, doubt: doubt))
+            } else if cut, !p.cameraWords.isEmpty {
+                let words = p.cameraWords.sorted().filter { $0 < p.words.count }.map { p.words[$0].text }.joined(separator: " ")
+                out.append(Line(id: p.id, start: p.start, text: words, tag: "Caméraman", removed: true, doubt: doubt))
+            } else if let doubt {
+                out.append(Line(id: p.id, start: p.start, text: p.text, tag: "Gardée", removed: false, doubt: doubt))
+            }
         }
-        .font(.caption)
-        .foregroundStyle(.secondary)
+        return out
+    }
+
+    @ViewBuilder private func removedList(_ r: AutoResult) -> some View {
+        let all = lines(r)
+        let doubts = all.filter { $0.doubt != nil }.count
+        if doubts > 0 {
+            Label(doubts == 1 ? "Claude a un doute sur 1 phrase" : "Claude a un doute sur \(doubts) phrases",
+                  systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+        }
+        if all.isEmpty {
+            Text("Aucune phrase retirée.").foregroundStyle(.secondary)
+        }
+        ForEach(all) { line in
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .top, spacing: 6) {
+                    Text(clock(line.start)).monospacedDigit().foregroundStyle(.tertiary)
+                    Text(line.text).strikethrough(line.removed).lineLimit(3)
+                        .foregroundStyle(line.removed ? .secondary : .primary)
+                    Spacer(minLength: 4)
+                    Text(line.tag).foregroundStyle(.tertiary)
+                }
+                if let doubt = line.doubt {
+                    Label(doubt, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .padding(.leading, 2)
+                }
+            }
+            .font(.caption)
+        }
     }
 
     // MARK: Export
