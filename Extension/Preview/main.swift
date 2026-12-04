@@ -24,6 +24,11 @@ Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { t in
     waited += 0.5
     MainActor.assumeIsolated {
         if (!model.busy && model.scripted != nil) || waited > 240 {
+            // PREVIEW_TOGGLE="3,5": flips those phrases by hand before the snapshot, to check the edited state.
+            for id in (ProcessInfo.processInfo.environment["PREVIEW_TOGGLE"] ?? "").split(separator: ",").compactMap({ Int($0) }) {
+                if let r = model.scripted { model.toggle(id, keep: !r.ids.contains(id)) }
+            }
+            window.displayIfNeeded()
             snap()
             if let r = model.scripted {
                 for p in r.phrases where !r.ids.contains(p.id) || r.camera.contains(p.id) || !p.cameraWords.isEmpty {

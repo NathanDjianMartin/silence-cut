@@ -27,6 +27,7 @@ final class PanelModel: ObservableObject {
     /// "Durée cible": Claude picks and reorders phrases to reach a length (Montage auto). Needs the AI.
     @Published var useTarget = false {
         didSet {
+            overrides = [:]
             guard scriptedAI, profile != nil, !busy else { return }
             if useTarget, auto == nil { generate(scripted: false) }
             else if !useTarget, scripted == nil { generate(scripted: true) }
@@ -49,13 +50,43 @@ final class PanelModel: ObservableObject {
         didSet { UserDefaults.standard.set(cutCamera, forKey: "cutCamera") }
     }
     @Published var showSettings = false
+    /// Choices made by hand in the phrase list: phrase id -> kept. They win over Claude's choice until Claude runs again.
+    @Published var overrides: [Int: Bool] = [:]
+
+    /// Claude's result with the hand-made choices applied. Keeping a phrase by hand also keeps the camera operator's words in it.
+    func applied(_ r: AutoResult) -> AutoResult {
+        guard !overrides.isEmpty else { return r }
+        var out = r
+        var ids = r.ids
+        for (id, keep) in overrides.sorted(by: { $0.key < $1.key }) where id < r.phrases.count {
+            if keep {
+                out.camera.remove(id)
+                out.offScript.remove(id)
+                out.phrases[id].cameraWords = []
+                if !ids.contains(id) { ids.insert(id, at: ids.lastIndex(where: { $0 < id }).map { $0 + 1 } ?? 0) }
+            } else {
+                ids.removeAll { $0 == id }
+            }
+        }
+        out.ids = ids
+        return out
+    }
+
+    /// Flips a phrase between kept and removed.
+    func toggle(_ id: Int, keep: Bool) {
+        guard let r = shownResult else { return }
+        overrides[id] = keep
+        // Back to Claude's own choice: no need to remember it.
+        let claudeKeeps = r.ids(cuttingCamera: mode == .auto || cutCamera).contains(id) && r.phrases[id].cameraWords.isEmpty
+        if keep == claudeKeeps { overrides[id] = nil }
+    }
 
     /// Recomputed from the cached audio levels, so sliders react instantly.
     var plan: CutPlan? { profile.map { makePlan($0, settings) } }
 
     /// AI-chosen phrases + the silence settings, recomputed live (the AI is not called again).
     var scriptedPlan: CutPlan? {
-        guard let scripted, let profile else { return nil }
+        guard let scripted = scripted.map(applied), let profile else { return nil }
         return silenceCutScripted(scripted.ids(cuttingCamera: cutCamera), scripted.phrases(cuttingCamera: cutCamera),
                                   profile, settings)
     }
@@ -63,7 +94,12 @@ final class PanelModel: ObservableObject {
     /// What gets dragged / imported: the silence cut, or the AI edit.
     var activePlan: CutPlan? {
         switch mode {
-        case .auto: return auto?.plan
+        case .auto:
+            guard let auto, let profile else { return nil }
+            if overrides.isEmpty { return auto.plan }
+            let r = applied(auto)
+            return autoPlan(ids: r.ids(cuttingCamera: true), phrases: r.phrases(cuttingCamera: true), profile: profile,
+                            maxPause: settings.minDuration)
         case .silences: return scriptedAI ? (scriptedPlan ?? (busy ? nil : plan)) : plan
         }
     }
@@ -71,12 +107,12 @@ final class PanelModel: ObservableObject {
     /// Seconds removed by each step, for the option rows. nil while the step has no result.
     var removedBySilences: Double? { profile.flatMap { p in plan.map { p.duration - $0.keptSeconds } } }
     var removedByTakes: Double? {
-        guard let scripted, let profile, let plan else { return nil }
+        guard let scripted = scripted.map(applied), let profile, let plan else { return nil }
         let both = silenceCutScripted(scripted.ids(cuttingCamera: false), scripted.phrases(cuttingCamera: false), profile, settings)
         return max(plan.keptSeconds - both.keptSeconds, 0)
     }
     var removedByCamera: Double? {
-        guard let scripted, let profile else { return nil }
+        guard let scripted = scripted.map(applied), let profile else { return nil }
         let both = silenceCutScripted(scripted.ids(cuttingCamera: false), scripted.phrases(cuttingCamera: false), profile, settings)
         let cut = silenceCutScripted(scripted.ids(cuttingCamera: true), scripted.phrases(cuttingCamera: true), profile, settings)
         return max(both.keptSeconds - cut.keptSeconds, 0)
@@ -147,6 +183,7 @@ final class PanelModel: ObservableObject {
             }
         }
         file = url
+        overrides = [:]
         profile = nil
         phrases = nil
         auto = nil
@@ -223,6 +260,7 @@ final class PanelModel: ObservableObject {
         busy = true
         progress = 0
         if isScripted { scripted = nil } else { auto = nil }
+        overrides = [:]
         let target: Double? = (isScripted || !useTarget) ? nil : targetSeconds
         let maxPause = settings.minDuration
         let model = self.model
@@ -330,6 +368,7 @@ struct PanelView: View {
     @ObservedObject var model: PanelModel
     @State private var targeted = false
     @State private var showSilenceSettings = false
+    @State private var filter = Filter.removed
 
     var body: some View {
         VStack(spacing: 0) {
@@ -457,76 +496,109 @@ struct PanelView: View {
                 }
             }
             if let r = model.shownResult {
-                Section("Phrases retirées") {
-                    removedList(r)
-                    Button("Relancer Claude") { model.generate(scripted: model.mode == .silences) }
-                        .buttonStyle(.link).disabled(model.busy)
+                Section("Phrases") {
+                    phraseList(model.applied(r), claude: r)
+                    HStack {
+                        Button("Relancer Claude") { model.generate(scripted: model.mode == .silences) }
+                            .disabled(model.busy)
+                        Spacer()
+                        if !model.overrides.isEmpty {
+                            Button("Annuler mes choix") { model.overrides = [:] }
+                        }
+                    }
+                    .buttonStyle(.link)
                 }
             }
         }
     }
 
+    enum Filter: String, CaseIterable { case removed = "Retirées", kept = "Gardées", doubts = "Doutes" }
+
     private struct Line: Identifiable {
-        let id: Int
+        let id: String
+        let phrase: Int
         let start: Double
         let text: String
         let tag: String
         let removed: Bool
         let doubt: String?
+        let edited: Bool
     }
 
-    /// Removed phrases (and kept ones Claude hesitates on), in the order of the rush.
+    /// Every phrase once, in the order of the rush. A kept phrase with the camera operator's words cut also gets a removed
+    /// line for those words.
     private func lines(_ r: AutoResult) -> [Line] {
         let cut = model.mode == .auto || model.cutCamera
-        let kept = Set(r.ids)
+        let kept = Set(r.ids(cuttingCamera: cut))
         var out: [Line] = []
         for p in r.phrases {
-            let doubt = r.doubts[p.id]
-            if r.camera.contains(p.id) {
-                if cut || doubt != nil {
-                    out.append(Line(id: p.id, start: p.start, text: p.text, tag: "Caméraman", removed: cut, doubt: doubt))
+            let doubt = r.doubts[p.id], edited = model.overrides[p.id] != nil
+            if kept.contains(p.id) {
+                out.append(Line(id: "\(p.id)", phrase: p.id, start: p.start, text: p.text, tag: edited ? "Remise" : "",
+                                removed: false, doubt: doubt, edited: edited))
+                if cut, !p.cameraWords.isEmpty {
+                    let words = p.cameraWords.sorted().filter { $0 < p.words.count }.map { p.words[$0].text }.joined(separator: " ")
+                    out.append(Line(id: "\(p.id)-w", phrase: p.id, start: p.start, text: words, tag: "Caméraman",
+                                    removed: true, doubt: nil, edited: false))
                 }
-            } else if !kept.contains(p.id) {
-                out.append(Line(id: p.id, start: p.start, text: p.text, tag: r.offScript.contains(p.id) ? "Hors script" : "Doublon",
-                                removed: true, doubt: doubt))
-            } else if cut, !p.cameraWords.isEmpty {
-                let words = p.cameraWords.sorted().filter { $0 < p.words.count }.map { p.words[$0].text }.joined(separator: " ")
-                out.append(Line(id: p.id, start: p.start, text: words, tag: "Caméraman", removed: true, doubt: doubt))
-            } else if let doubt {
-                out.append(Line(id: p.id, start: p.start, text: p.text, tag: "Gardée", removed: false, doubt: doubt))
+            } else {
+                let tag = edited ? "Retirée" : r.camera.contains(p.id) ? "Caméraman" : r.offScript.contains(p.id) ? "Hors script" : "Doublon"
+                out.append(Line(id: "\(p.id)", phrase: p.id, start: p.start, text: p.text, tag: tag,
+                                removed: true, doubt: doubt, edited: edited))
             }
         }
         return out
     }
 
-    @ViewBuilder private func removedList(_ r: AutoResult) -> some View {
+    @ViewBuilder private func phraseList(_ r: AutoResult, claude: AutoResult) -> some View {
         let all = lines(r)
-        let doubts = all.filter { $0.doubt != nil }.count
-        if doubts > 0 {
-            Label(doubts == 1 ? "Claude a un doute sur 1 phrase" : "Claude a un doute sur \(doubts) phrases",
-                  systemImage: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+        let removed = all.filter(\.removed), kept = all.filter { !$0.removed }, doubts = all.filter { $0.doubt != nil }
+        Picker("", selection: $filter) {
+            Text("Retirées \(removed.count)").tag(Filter.removed)
+            Text("Gardées \(kept.count)").tag(Filter.kept)
+            Text("Doutes \(doubts.count)").tag(Filter.doubts)
         }
-        if all.isEmpty {
-            Text("Aucune phrase retirée.").foregroundStyle(.secondary)
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        if !doubts.isEmpty, filter != .doubts {
+            Button { filter = .doubts } label: {
+                Label(doubts.count == 1 ? "Claude a un doute sur 1 phrase" : "Claude a un doute sur \(doubts.count) phrases",
+                      systemImage: "exclamationmark.triangle.fill")
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.orange)
         }
-        ForEach(all) { line in
+        let shown = filter == .removed ? removed : filter == .kept ? kept : doubts
+        if shown.isEmpty {
+            Text(filter == .removed ? "Aucune phrase retirée." : filter == .kept ? "Aucune phrase gardée." : "Aucun doute.")
+                .foregroundStyle(.secondary)
+        }
+        ForEach(shown) { line in phraseRow(line) }
+    }
+
+    private func phraseRow(_ line: Line) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(clock(line.start)).monospacedDigit().foregroundStyle(.tertiary)
             VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .top, spacing: 6) {
-                    Text(clock(line.start)).monospacedDigit().foregroundStyle(.tertiary)
-                    Text(line.text).strikethrough(line.removed).lineLimit(3)
-                        .foregroundStyle(line.removed ? .secondary : .primary)
-                    Spacer(minLength: 4)
-                    Text(line.tag).foregroundStyle(.tertiary)
-                }
+                Text(line.text).strikethrough(line.removed).lineLimit(3)
+                    .foregroundStyle(line.removed ? .secondary : .primary)
                 if let doubt = line.doubt {
-                    Label(doubt, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .padding(.leading, 2)
+                    Label(doubt, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                 }
             }
-            .font(.caption)
+            Spacer(minLength: 4)
+            if !line.tag.isEmpty {
+                Text(line.tag).foregroundStyle(line.edited ? Color.accentColor : Color.secondary.opacity(0.7))
+            }
+            Button { model.toggle(line.phrase, keep: line.removed) } label: {
+                Image(systemName: line.removed ? "plus.circle" : "minus.circle")
+                    .font(.body)
+                    .foregroundStyle(line.removed ? Color.accentColor : .secondary)
+            }
+            .buttonStyle(.borderless)
+            .help(line.removed ? "Garder cette phrase" : "Retirer cette phrase")
         }
+        .font(.caption)
     }
 
     // MARK: Export
