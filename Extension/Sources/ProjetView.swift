@@ -20,12 +20,22 @@ struct FinalCutPlace: Equatable {
     var eventPath: String { (libraryPath as NSString).appendingPathComponent(event) }
     var libraryName: String { ((libraryPath as NSString).lastPathComponent as NSString).deletingPathExtension }
 
+    private static var lastTrace = ""
+    /// Journal (tmp/silencecut.log du conteneur) seulement quand le résultat change : le minuteur appelle souvent.
+    private static func note(_ s: String) {
+        if s != lastTrace { lastTrace = s; trace("place: " + s) }
+    }
+
     static func current() -> FinalCutPlace? {
-        guard let host = ProExtensionHostSingleton() as? FCPXHost,
-              let sequence = host.timeline?.activeSequence else { return nil }
+        guard let raw = ProExtensionHostSingleton() else { note("pas d'hôte"); return nil }
+        guard let host = raw as? FCPXHost else { note("hôte \(type(of: raw)) sans FCPXHost"); return nil }
+        guard let timeline = host.timeline else { note("\(host.bundleIdentifier) : pas de timeline"); return nil }
+        guard let sequence = timeline.activeSequence else { note("\(host.bundleIdentifier) : pas de séquence active"); return nil }
         var project: String?, event: String?, library: URL?
+        var chain: [String] = []
         var node: FCPXObject? = sequence
         while let n = node {
+            chain.append("\(n.objectType.rawValue):\(type(of: n))")
             switch n.objectType {
             case .project: project = (n as? FCPXProject)?.name
             case .event: event = (n as? FCPXEvent)?.name
@@ -34,10 +44,22 @@ struct FinalCutPlace: Equatable {
             }
             node = n.container
         }
+        note("\(host.bundleIdentifier) séquence « \(sequence.name) » chaîne \(chain) événement \(event ?? "nil") bibliothèque \(library?.path ?? "nil")")
         guard let event, let library else { return nil }
         return FinalCutPlace(libraryPath: library.path, event: event, project: project ?? sequence.name,
                              bundleId: host.bundleIdentifier)
     }
+}
+
+/// Un événement d'une bibliothèque ouverte, listé par le relais (GET /evenements).
+struct OpenEvent: Decodable, Equatable, Hashable, Identifiable {
+    var libraryPath: String
+    var library: String
+    var event: String
+    var eventPath: String
+    var media: Int
+    var finalCut: String
+    var id: String { eventPath }
 }
 
 struct ProjetStatus: Decodable, Equatable {
@@ -58,7 +80,12 @@ final class ProjetModel: ObservableObject {
     @Published var prompt = UserDefaults.standard.string(forKey: "projetPrompt") ?? "" {
         didSet { UserDefaults.standard.set(prompt, forKey: "projetPrompt") }
     }
-    @Published var place: FinalCutPlace?
+    @Published var place: FinalCutPlace?          // timeline active, quand Final Cut en donne une
+    @Published var events: [OpenEvent] = []
+    /// Événement choisi (chemin du dossier). Suit la timeline active quand elle change.
+    @Published var selected = UserDefaults.standard.string(forKey: "projetEvent") ?? "" {
+        didSet { UserDefaults.standard.set(selected, forKey: "projetEvent") }
+    }
     @Published var status: ProjetStatus?
     @Published var error = ""
     private var timer: Timer?
@@ -72,8 +99,23 @@ final class ProjetModel: ObservableObject {
 
     var running: Bool { status?.running == true && status?.done != true }
 
+    var chosen: OpenEvent? { events.first { $0.eventPath == selected } }
+
     func refresh() {
-        if let p = FinalCutPlace.current() { place = p }
+        let now = FinalCutPlace.current()
+        if let now, now != place {
+            place = now
+            selected = now.eventPath
+        }
+        Task {
+            if let (data, _) = try? await URLSession.shared.data(from: bridgeURL.appendingPathComponent("evenements")),
+               let list = try? JSONDecoder().decode([String: [OpenEvent]].self, from: data)["events"], list != events {
+                events = list
+            }
+            if chosen == nil, let first = events.first(where: { $0.eventPath == place?.eventPath }) ?? events.first {
+                selected = first.eventPath
+            }
+        }
         Task {
             guard let (data, _) = try? await URLSession.shared.data(from: bridgeURL.appendingPathComponent("projet")),
                   let s = try? JSONDecoder().decode(ProjetStatus.self, from: data) else { return }
@@ -83,12 +125,11 @@ final class ProjetModel: ObservableObject {
 
     func start() {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, let place else { return }
+        guard !text.isEmpty, let ev = chosen else { return }
         error = ""
-        var job: [String: Any] = ["prompt": text, "libraryPath": place.libraryPath, "eventPath": place.eventPath,
-                                  "event": place.event]
-        if let p = place.project { job["project"] = p }
-        if let b = place.bundleId { job["finalCut"] = b }
+        var job: [String: Any] = ["prompt": text, "libraryPath": ev.libraryPath, "eventPath": ev.eventPath,
+                                  "event": ev.event, "finalCut": place?.bundleId ?? ev.finalCut]
+        if let p = place, p.eventPath == ev.eventPath, let name = p.project { job["project"] = name }
         Task {
             do {
                 var req = URLRequest(url: bridgeURL.appendingPathComponent("projet"))
@@ -119,15 +160,14 @@ struct ProjetView: View {
 
     var body: some View {
         Section {
-            if let p = model.place {
-                LabeledContent("Événement") {
-                    VStack(alignment: .trailing, spacing: 1) {
-                        Text(p.event).lineLimit(1).truncationMode(.middle)
-                        Text(p.libraryName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            if model.events.isEmpty {
+                Text("Aucune bibliothèque ouverte.").foregroundStyle(.secondary)
+            } else {
+                Picker("Événement", selection: $model.selected) {
+                    ForEach(model.events) { e in
+                        Text("\(e.library) › \(e.event) (\(e.media))").tag(e.eventPath)
                     }
                 }
-            } else {
-                Text("Ouvrez un projet de l'événement dans la timeline.").foregroundStyle(.secondary)
             }
         }
         Section("Demande à Claude") {
@@ -144,7 +184,7 @@ struct ProjetView: View {
                     Button("Lancer") { model.start() }
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.return, modifiers: .command)
-                        .disabled(model.place == nil || model.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(model.chosen == nil || model.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             if !model.error.isEmpty { Text(model.error).font(.caption).foregroundStyle(.orange) }

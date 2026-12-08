@@ -314,7 +314,7 @@ def file_url(p):
 
 def build_fcpxml(plan, media, library_path, event_name):
     """media : nom -> {path, info}. Écrit un projet par entrée de plan['projects']."""
-    used = {c['media'] for pr in plan['projects'] for c in pr['clips']}
+    used = {x['media'] for pr in plan['projects'] for c in pr['clips'] for x in [c] + c.get('variants', [])}
     formats, assets, res = {}, {}, []
 
     def fmt_id(w, h, rate):
@@ -338,12 +338,30 @@ def build_fcpxml(plan, media, library_path, event_name):
         for c in pr['clips']:
             i = media[c['media']]['info']
             tc0 = tc_frames(i['timecode'], i['rate'])
-            for a, b in c['pieces']:
+            for k, (a, b) in enumerate(c['pieces']):
                 fa = round(a * i['rate'])                         # début sur la grille du rush
                 nd = max(1, round((b - a) * seq_rate))            # durée sur la grille du projet
-                spine.append(f'        <asset-clip ref="{assets[c["media"]]}" name="{esc(os.path.splitext(c["media"])[0])}" '
-                             f'offset="{t_str(offset, seq_rate)}" start="{t_str(tc0 + fa, i["rate"])}" '
-                             f'duration="{t_str(nd, seq_rate)}" tcFormat="NDF"/>')
+                start = t_str(tc0 + fa, i['rate'])
+                head = (f'        <asset-clip ref="{assets[c["media"]]}" name="{esc(os.path.splitext(c["media"])[0])}" '
+                        f'offset="{t_str(offset, seq_rate)}" start="{start}" duration="{t_str(nd, seq_rate)}" tcFormat="NDF"')
+                lanes = []
+                if k == 0:
+                    # Variantes de ce passage : chacune dans son scénario connecté, une piste au-dessus de l'autre,
+                    # calée sur le début du passage principal (offset dans le temps du clip parent).
+                    for lane, v in enumerate(c.get('variants', []), 1):
+                        vi = media[v['media']]['info']
+                        vtc = tc_frames(vi['timecode'], vi['rate'])
+                        inner, vo = [], 0
+                        for va, vb in v['pieces']:
+                            vd = max(1, round((vb - va) * seq_rate))
+                            inner.append(f'            <asset-clip ref="{assets[v["media"]]}" '
+                                         f'name="{esc(os.path.splitext(v["media"])[0])}" offset="{t_str(vo, seq_rate)}" '
+                                         f'start="{t_str(vtc + round(va * vi["rate"]), vi["rate"])}" '
+                                         f'duration="{t_str(vd, seq_rate)}" tcFormat="NDF"/>')
+                            vo += vd
+                        lanes.append(f'          <spine lane="{lane}" offset="{start}">\n' + '\n'.join(inner)
+                                     + '\n          </spine>')
+                spine.append(head + ('>\n' + '\n'.join(lanes) + '\n        </asset-clip>' if lanes else '/>'))
                 offset += nd
         projects_xml.append(
             f'      <project name="{esc(pr["name"])}">\n'
@@ -378,19 +396,26 @@ def check_plan(plan, media):
     lower = {k.lower(): k for k in media}
     for pr in plan['projects']:
         pr['name'] = str(pr.get('name') or 'Montage Claude').strip()[:120]
-        ok = []
-        for c in pr.get('clips', []):
+        def valid(c):
             name = lower.get(str(c.get('media', '')).lower()) or lower.get(os.path.basename(str(c.get('media', ''))).lower())
             if not name:
-                problems.append(f"{pr['name']} : rush inconnu « {c.get('media')} »"); continue
+                problems.append(f"{pr['name']} : rush inconnu « {c.get('media')} »"); return None
             dur = media[name]['info']['duration']
             try:
                 a, b = max(0.0, float(c['start'])), min(dur, float(c['end']))
             except (KeyError, TypeError, ValueError):
-                problems.append(f"{pr['name']} : bornes illisibles sur {name}"); continue
+                problems.append(f"{pr['name']} : bornes illisibles sur {name}"); return None
             if b - a < 0.1:
-                problems.append(f"{pr['name']} : passage vide sur {name} ({a:.2f} → {b:.2f})"); continue
-            ok.append({'media': name, 'start': a, 'end': b, 'clean': c.get('clean', pr.get('clean', True))})
+                problems.append(f"{pr['name']} : passage vide sur {name} ({a:.2f} → {b:.2f})"); return None
+            return {'media': name, 'start': a, 'end': b, 'clean': c.get('clean', pr.get('clean', True))}
+
+        ok = []
+        for c in pr.get('clips', []):
+            v = valid(c)
+            if v:
+                # variantes : autres prises possibles de ce passage (autre hook, autre CTA), empilées au-dessus
+                v['variants'] = [x for x in (valid(w) for w in c.get('variants') or [] if isinstance(w, dict)) if x]
+                ok.append(v)
         pr['clips'] = ok
     plan['projects'] = [p for p in plan['projects'] if p['clips']]
     if not plan['projects']:
@@ -401,9 +426,11 @@ def check_plan(plan, media):
 def apply_cleaning(plan, media, words):
     for pr in plan['projects']:
         for c in pr['clips']:
-            dur = media[c['media']]['info']['duration']
-            c['pieces'] = (clean_pieces(c['start'], c['end'], words.get(c['media'], []), dur) if c['clean']
-                           else [(c['start'], c['end'])])
+            for x in [c] + c.get('variants', []):
+                dur = media[x['media']]['info']['duration']
+                x['pieces'] = (clean_pieces(x['start'], x['end'], words.get(x['media'], []), dur) if x['clean']
+                               else [(x['start'], x['end'])])
+            c['variants'] = [v for v in c.get('variants', []) if v['pieces']]
         pr['clips'] = [c for c in pr['clips'] if c['pieces']]
         pr['duration'] = round(sum(b - a for c in pr['clips'] for a, b in c['pieces']), 2)
 

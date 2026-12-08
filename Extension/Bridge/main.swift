@@ -11,6 +11,7 @@ import Network
 //        mode « Tout le projet » : lance Resources/montage_projet.py sur tous les rushs de l'événement
 //   GET  /projet       -> état du dernier travail (status.json écrit par le script) + "running"
 //   POST /projet/stop  -> arrête le travail en cours
+//   GET  /evenements   -> événements des bibliothèques ouvertes dans Final Cut (classique ou Creator Studio)
 
 let port: NWEndpoint.Port = 47821
 let queue = DispatchQueue(label: "bridge", attributes: .concurrent)
@@ -141,6 +142,43 @@ func projetStatus() -> [String: Any] {
     return s
 }
 
+/// Bibliothèques que Final Cut tient ouvertes (lsof sur ses process), puis leurs événements : un dossier avec
+/// CurrentVersion.fcpevent. Le panneau (sandbox) ne peut pas le savoir seul quand aucune séquence n'est active.
+func openEvents() -> [[String: Any]] {
+    func run(_ tool: String, _ args: [String]) -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: tool); p.arguments = args
+        let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return "" }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(decoding: data, as: UTF8.self)
+    }
+    var libraries: [String: String] = [:]          // chemin -> identifiant du Final Cut qui l'a ouverte
+    for (bundle, exe) in [("com.apple.FinalCutApp", "Final Cut Pro Creator Studio.app"), ("com.apple.FinalCut", "Final Cut Pro.app")] {
+        for pid in run("/usr/bin/pgrep", ["-f", "\(exe)/Contents/MacOS/Final Cut Pro$"]).split(separator: "\n") {
+            for line in run("/usr/sbin/lsof", ["-Fn", "-p", String(pid)]).split(separator: "\n") where line.hasPrefix("n") {
+                if let r = line.range(of: ".fcpbundle") {
+                    libraries[String(line[line.index(after: line.startIndex)..<r.upperBound])] = bundle
+                }
+            }
+        }
+    }
+    let fm = FileManager.default
+    var events: [[String: Any]] = []
+    for (lib, bundle) in libraries.sorted(by: { $0.key < $1.key }) {
+        for name in ((try? fm.contentsOfDirectory(atPath: lib)) ?? []).sorted() where !name.hasPrefix(".") && !name.hasPrefix("__") {
+            let dir = (lib as NSString).appendingPathComponent(name)
+            guard fm.fileExists(atPath: (dir as NSString).appendingPathComponent("CurrentVersion.fcpevent")) else { continue }
+            let media = (try? fm.contentsOfDirectory(atPath: (dir as NSString).appendingPathComponent("Original Media")))?
+                .filter { !$0.hasPrefix(".") }.count ?? 0
+            events.append(["libraryPath": lib, "library": ((lib as NSString).lastPathComponent as NSString).deletingPathExtension,
+                           "event": name, "eventPath": dir, "media": media, "finalCut": bundle])
+        }
+    }
+    return events
+}
+
 // MARK: - Minimal HTTP over loopback
 
 func respond(_ c: NWConnection, _ status: Int, _ body: [String: Any]) {
@@ -193,6 +231,8 @@ func handle(_ c: NWConnection, _ buffer: Data = Data()) {
             if let id = r.id { respond(c, 200, ["id": id]) } else { respond(c, 400, ["error": r.error ?? "?"]) }
         case ("GET", "/projet"):
             respond(c, 200, projetStatus())
+        case ("GET", "/evenements"):
+            queue.async { respond(c, 200, ["events": openEvents()]) }
         case ("POST", "/projet/stop"):
             stopProjet()
             respond(c, 200, ["ok": true])
