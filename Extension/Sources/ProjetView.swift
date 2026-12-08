@@ -62,6 +62,29 @@ struct OpenEvent: Decodable, Equatable, Hashable, Identifiable {
     var id: String { eventPath }
 }
 
+/// Format des séquences créées. "auto" : 9:16 ou 16:9 d'après le premier rush, 4K si le rush l'est.
+enum SequenceSize: String, CaseIterable, Identifiable {
+    case auto, v4k = "2160x3840", vhd = "1080x1920", h4k = "3840x2160", hhd = "1920x1080", square = "1080x1080", portrait = "1080x1350"
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto: return "Auto (d'après les rushs)"
+        case .v4k: return "9:16 · 2160 × 3840"
+        case .vhd: return "9:16 · 1080 × 1920"
+        case .h4k: return "16:9 · 3840 × 2160"
+        case .hhd: return "16:9 · 1920 × 1080"
+        case .square: return "1:1 · 1080 × 1080"
+        case .portrait: return "4:5 · 1080 × 1350"
+        }
+    }
+}
+
+enum SequenceRate: String, CaseIterable, Identifiable {
+    case auto, r23976 = "23.976", r24 = "24", r25 = "25", r2997 = "29.97", r30 = "30", r50 = "50", r5994 = "59.94", r60 = "60"
+    var id: String { rawValue }
+    var title: String { self == .auto ? "Auto (d'après les rushs)" : rawValue.replacingOccurrences(of: ".", with: ",") + " i/s" }
+}
+
 struct ProjetStatus: Decodable, Equatable {
     struct Item: Decodable, Equatable, Hashable { var name: String; var duration: Double }
     var id: String?
@@ -88,6 +111,12 @@ final class ProjetModel: ObservableObject {
     }
     @Published var status: ProjetStatus?
     @Published var error = ""
+    @Published var size = SequenceSize(rawValue: UserDefaults.standard.string(forKey: "projetSize") ?? "") ?? .auto {
+        didSet { UserDefaults.standard.set(size.rawValue, forKey: "projetSize") }
+    }
+    @Published var rate = SequenceRate(rawValue: UserDefaults.standard.string(forKey: "projetRate") ?? "") ?? .auto {
+        didSet { UserDefaults.standard.set(rate.rawValue, forKey: "projetRate") }
+    }
     private var timer: Timer?
 
     init() {
@@ -128,7 +157,8 @@ final class ProjetModel: ObservableObject {
         guard !text.isEmpty, let ev = chosen else { return }
         error = ""
         var job: [String: Any] = ["prompt": text, "libraryPath": ev.libraryPath, "eventPath": ev.eventPath,
-                                  "event": ev.event, "finalCut": place?.bundleId ?? ev.finalCut]
+                                  "event": ev.event, "finalCut": place?.bundleId ?? ev.finalCut,
+                                  "size": size.rawValue, "rate": rate.rawValue]
         if let p = place, p.eventPath == ev.eventPath, let name = p.project { job["project"] = name }
         Task {
             do {
@@ -168,6 +198,12 @@ struct ProjetView: View {
                         Text("\(e.library) › \(e.event) (\(e.media))").tag(e.eventPath)
                     }
                 }
+            }
+            Picker("Format", selection: $model.size) {
+                ForEach(SequenceSize.allCases) { Text($0.title).tag($0) }
+            }
+            Picker("Cadence", selection: $model.rate) {
+                ForEach(SequenceRate.allCases) { Text($0.title).tag($0) }
             }
         }
         Section("Demande à Claude") {

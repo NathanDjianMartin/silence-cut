@@ -325,8 +325,22 @@ def seq_size(info):
     return (2160, 3840) if h > w and big else (1080, 1920) if h > w else (3840, 2160) if big else (1920, 1080)
 
 
-def build_fcpxml(plan, media, library_path, event_name):
-    """media : nom -> {path, info}. Écrit un projet par entrée de plan['projects']."""
+def chosen_format(size, rate):
+    """Format choisi dans le panneau : ("2160x3840" | "auto", "25" | "29.97" | "auto") -> ((w, h) ou None, Fraction ou None)."""
+    dims = None
+    m = re.fullmatch(r'(\d+)x(\d+)', str(size or ''))
+    if m:
+        dims = (int(m.group(1)), int(m.group(2)))
+    fr = {'23.976': Fraction(24000, 1001), '29.97': Fraction(30000, 1001), '59.94': Fraction(60000, 1001)}.get(str(rate))
+    if fr is None and re.fullmatch(r'\d+', str(rate or '')):
+        fr = Fraction(int(rate))
+    return dims, fr
+
+
+def build_fcpxml(plan, media, library_path, event_name, size=None, rate=None):
+    """media : nom -> {path, info}. Écrit un projet par entrée de plan['projects']. size / rate : format de séquence
+    choisi dans le panneau (sinon d'après le premier rush)."""
+    dims, fixed_rate = chosen_format(size, rate)
     used = {x['media'] for pr in plan['projects'] for c in pr['clips'] for x in [c] + c.get('variants', [])}
     formats, assets, res = {}, {}, []
 
@@ -345,8 +359,8 @@ def build_fcpxml(plan, media, library_path, event_name):
     projects_xml = []
     for pr in plan['projects']:
         first = media[pr['clips'][0]['media']]['info']
-        seq_rate = first['rate']
-        seq_fmt = fmt_id(*seq_size(first), seq_rate)
+        seq_rate = fixed_rate or first['rate']
+        seq_fmt = fmt_id(*(dims or seq_size(first)), seq_rate)
         offset, spine = 0, []
         for c in pr['clips']:
             i = media[c['media']]['info']
@@ -562,7 +576,8 @@ def cmd_run(job_path):
         status(stage='Coupes et nettoyage', detail=f"{len(plan['projects'])} montages")
         apply_cleaning(plan, media, words)
         json.dump(plan, open(os.path.join(workdir, 'plan-final.json'), 'w'), ensure_ascii=False, indent=1)
-        xml = build_fcpxml(plan, media, lib, job.get('event') or os.path.basename(event_dir))
+        xml = build_fcpxml(plan, media, lib, job.get('event') or os.path.basename(event_dir),
+                           size=job.get('size'), rate=job.get('rate'))
         safe = re.sub(r'[^\w\- ]+', '', job.get('event') or 'montage').strip() or 'montage'
         out = os.path.join(workdir, f'{safe} - SilenceCut.fcpxml')
         open(out, 'w').write(xml)
