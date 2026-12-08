@@ -411,8 +411,8 @@ struct PanelView: View {
             .popover(isPresented: $model.showSettings, arrowEdge: .bottom) { SettingsView(model: model) }
         }
         .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 2)
+        .padding(.top, 34)      // le panneau de Final Cut dessine sous sa barre de titre (≈ 28 pt)
+        .padding(.bottom, 4)
     }
 
     // MARK: Clip

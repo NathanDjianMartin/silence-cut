@@ -167,6 +167,7 @@ def probe(path):
         return None
     rate = snap_rate(v.get('avg_frame_rate') or v.get('r_frame_rate') or '25/1')
     w, h = int(v.get('width', 1920)), int(v.get('height', 1080))
+    raw_w, raw_h = w, h                                   # dimensions du fichier, avant rotation
     rot = v.get('tags', {}).get('rotate') or next((str(int(d.get('rotation', 0))) for d in v.get('side_data_list', [])
                                                    if 'rotation' in d), '0')
     if rot.lstrip('-') in ('90', '270'):
@@ -174,7 +175,7 @@ def probe(path):
     tc = (v.get('tags', {}).get('timecode') or j.get('format', {}).get('tags', {}).get('timecode')
           or next((s.get('tags', {}).get('timecode') for s in j.get('streams', []) if s.get('tags', {}).get('timecode')), None))
     return {'duration': float(j.get('format', {}).get('duration') or v.get('duration') or 0), 'rate': rate,
-            'width': w, 'height': h, 'audio': bool(a), 'channels': int(a.get('channels', 2)) if a else 0,
+            'width': w, 'height': h, 'rawW': raw_w, 'rawH': raw_h, 'audio': bool(a), 'channels': int(a.get('channels', 2)) if a else 0,
             'audioRate': int(a.get('sample_rate', 48000)) if a else 48000, 'timecode': tc}
 
 
@@ -316,6 +317,14 @@ def file_url(p):
     return 'file://' + quote(p)
 
 
+def seq_size(info):
+    """Format de séquence standard d'après le rush tel qu'il se lit (rotation comprise) : 9:16 ou 16:9, 4K si le rush
+    l'est. Final Cut refuse une séquence aux dimensions du capteur (2560x3840, 3968x5952…)."""
+    w, h = info['width'], info['height']
+    big = max(w, h) >= 3840
+    return (2160, 3840) if h > w and big else (1080, 1920) if h > w else (3840, 2160) if big else (1920, 1080)
+
+
 def build_fcpxml(plan, media, library_path, event_name):
     """media : nom -> {path, info}. Écrit un projet par entrée de plan['projects']."""
     used = {x['media'] for pr in plan['projects'] for c in pr['clips'] for x in [c] + c.get('variants', [])}
@@ -329,7 +338,7 @@ def build_fcpxml(plan, media, library_path, event_name):
 
     for name in sorted(used):
         i = media[name]['info']
-        fmt_id(i['width'], i['height'], i['rate'])
+        fmt_id(i.get('rawW', i['width']), i.get('rawH', i['height']), i['rate'])
     for n, name in enumerate(sorted(used)):
         assets[name] = f'a{n + 1}'
 
@@ -337,7 +346,7 @@ def build_fcpxml(plan, media, library_path, event_name):
     for pr in plan['projects']:
         first = media[pr['clips'][0]['media']]['info']
         seq_rate = first['rate']
-        seq_fmt = fmt_id(first['width'], first['height'], seq_rate)
+        seq_fmt = fmt_id(*seq_size(first), seq_rate)
         offset, spine = 0, []
         for c in pr['clips']:
             i = media[c['media']]['info']
@@ -361,11 +370,14 @@ def build_fcpxml(plan, media, library_path, event_name):
                             inner.append(f'            <asset-clip ref="{assets[v["media"]]}" '
                                          f'name="{esc(os.path.splitext(v["media"])[0])}" offset="{t_str(vo, seq_rate)}" '
                                          f'start="{t_str(vtc + round(va * vi["rate"]), vi["rate"])}" '
-                                         f'duration="{t_str(vd, seq_rate)}" tcFormat="NDF"/>')
+                                         f'duration="{t_str(vd, seq_rate)}" tcFormat="NDF">'
+                                         f'<adjust-conform type="fill"/></asset-clip>')
                             vo += vd
                         lanes.append(f'          <spine lane="{lane}" offset="{start}">\n' + '\n'.join(inner)
                                      + '\n          </spine>')
-                spine.append(head + ('>\n' + '\n'.join(lanes) + '\n        </asset-clip>' if lanes else '/>'))
+                # remplissage : un rush 3:2 posé dans une séquence 9:16 ou 16:9 remplit le cadre, sans bandes noires
+                spine.append(head + '>\n          <adjust-conform type="fill"/>\n' + ''.join(l + '\n' for l in lanes)
+                             + '        </asset-clip>')
                 offset += nd
         projects_xml.append(
             f'      <project name="{esc(pr["name"])}">\n'
@@ -374,7 +386,8 @@ def build_fcpxml(plan, media, library_path, event_name):
             '\n        </spine>\n       </sequence>\n      </project>')
 
     for (w, h, rate), fid in formats.items():
-        res.append(f'    <format id="{fid}" frameDuration="{t_str(1, rate)}" width="{w}" height="{h}"/>')
+        res.append(f'    <format id="{fid}" frameDuration="{t_str(1, rate)}" width="{w}" height="{h}" '
+                   f'colorSpace="1-1-1 (Rec. 709)"/>')
     for name, aid in assets.items():
         m = media[name]; i = m['info']
         tc0 = tc_frames(i['timecode'], i['rate'])
@@ -382,7 +395,7 @@ def build_fcpxml(plan, media, library_path, event_name):
                  if i['audio'] else '')
         res.append(f'    <asset id="{aid}" name="{esc(os.path.splitext(name)[0])}" start="{t_str(tc0, i["rate"])}" '
                    f'duration="{t_str(int(i["duration"] * i["rate"]), i["rate"])}" hasVideo="1"{audio} '
-                   f'format="{fmt_id(i["width"], i["height"], i["rate"])}">\n'
+                   f'format="{fmt_id(i.get("rawW", i["width"]), i.get("rawH", i["height"]), i["rate"])}">\n'
                    f'      <media-rep kind="original-media" src="{file_url(m["path"])}"/>\n    </asset>')
 
     lib = f' location="{file_url(library_path.rstrip("/") + "/")}"' if library_path else ''
