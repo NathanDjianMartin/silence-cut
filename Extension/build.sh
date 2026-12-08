@@ -13,6 +13,8 @@ mkdir -p "$OUT/Contents/Resources" && cp Assets/AppIcon.icns "$OUT/Contents/Reso
 # Relay that runs the `claude` command for the sandboxed extension (started by launchd, see install.sh).
 mkdir -p "$OUT/Contents/Helpers"
 swiftc -O -target arm64-apple-macos26.0 -o "$OUT/Contents/Helpers/silencecut-bridge" Bridge/main.swift
+# Mode « Tout le projet » : script lancé par le relais, et les consignes données à Claude.
+cp Projet/montage_projet.py Projet/montage_projet.md "$OUT/Contents/Resources/"
 
 APPEX="$OUT/Contents/PlugIns/SilenceCutExt.appex"
 swiftc -O -target arm64-apple-macos26.0 -application-extension -parse-as-library \

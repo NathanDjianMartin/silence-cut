@@ -7,6 +7,10 @@ import Network
 //
 //   GET  /health -> {"ok":true,"claude":"/path/to/claude"}
 //   POST /claude {"system": "...", "prompt": "...", "model": "opus", "effort": "medium"} -> {"text": "..."} or {"error": "..."}
+//   POST /projet {"prompt", "libraryPath", "eventPath", "event", "project", "finalCut"} -> {"id": "..."}
+//        mode « Tout le projet » : lance Resources/montage_projet.py sur tous les rushs de l'événement
+//   GET  /projet       -> état du dernier travail (status.json écrit par le script) + "running"
+//   POST /projet/stop  -> arrête le travail en cours
 
 let port: NWEndpoint.Port = 47821
 let queue = DispatchQueue(label: "bridge", attributes: .concurrent)
@@ -76,6 +80,67 @@ func runClaude(system: String, prompt: String, model: String, effort: String) ->
     return (nil, message.isEmpty ? "claude a échoué (code \(p.terminationStatus))." : String(message.prefix(400)))
 }
 
+// MARK: - Mode « Tout le projet »
+
+let projetLock = NSLock()
+var projetProcess: Process?
+
+var supportDir: URL {
+    let d = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/SilenceCut")
+    try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+    return d
+}
+
+/// Le script est rangé dans SilenceCut.app/Contents/Resources, à côté de Contents/Helpers où tourne ce relais.
+var projetScript: URL {
+    URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/montage_projet.py")
+}
+
+func startProjet(_ job: [String: Any]) -> (id: String?, error: String?) {
+    guard let prompt = job["prompt"] as? String, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    else { return (nil, "Demande vide.") }
+    guard FileManager.default.fileExists(atPath: projetScript.path) else { return (nil, "montage_projet.py absent : relancez build.sh.") }
+    stopProjet()
+    let id = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+    var j = job
+    j["id"] = id
+    let jobURL = supportDir.appendingPathComponent("job.json")
+    let status: [String: Any] = ["id": id, "prompt": prompt, "stage": "Démarrage", "done": false, "ok": false]
+    guard let data = try? JSONSerialization.data(withJSONObject: j),
+          (try? data.write(to: jobURL)) != nil,
+          (try? JSONSerialization.data(withJSONObject: status).write(to: supportDir.appendingPathComponent("status.json"))) != nil
+    else { return (nil, "Écriture du travail impossible.") }
+
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    p.arguments = [projetScript.path, "run", jobURL.path]
+    var env = ProcessInfo.processInfo.environment
+    env["ANTHROPIC_API_KEY"] = nil
+    p.environment = env
+    let logURL = supportDir.appendingPathComponent("projet.log")
+    FileManager.default.createFile(atPath: logURL.path, contents: nil)
+    let logFile = try? FileHandle(forWritingTo: logURL)
+    p.standardOutput = logFile ?? FileHandle.nullDevice
+    p.standardError = logFile ?? FileHandle.nullDevice
+    do { try p.run() } catch { return (nil, "Lancement impossible : \(error.localizedDescription)") }
+    projetLock.lock(); projetProcess = p; projetLock.unlock()
+    log("projet \(id) lancé : \(j["event"] ?? "?")")
+    return (id, nil)
+}
+
+func stopProjet() {
+    projetLock.lock(); let p = projetProcess; projetProcess = nil; projetLock.unlock()
+    if let p, p.isRunning { p.terminate() }    // le script tue aussi le claude en cours et écrit « Arrêté »
+}
+
+func projetStatus() -> [String: Any] {
+    var s = (try? JSONSerialization.jsonObject(with: Data(contentsOf: supportDir.appendingPathComponent("status.json"))))
+        as? [String: Any] ?? [:]
+    projetLock.lock(); s["running"] = projetProcess?.isRunning == true; projetLock.unlock()
+    return s
+}
+
 // MARK: - Minimal HTTP over loopback
 
 func respond(_ c: NWConnection, _ status: Int, _ body: [String: Any]) {
@@ -121,6 +186,16 @@ func handle(_ c: NWConnection, _ buffer: Data = Data()) {
                 log("claude \(model)/\(effort) \(prompt.count) chars -> \(r.error == nil ? "ok" : "error") in \(Int(Date().timeIntervalSince(started))) s")
                 if let text = r.text { respond(c, 200, ["text": text]) } else { respond(c, 502, ["error": r.error ?? "?"]) }
             }
+        case ("POST", "/projet"):
+            guard let json = try? JSONSerialization.jsonObject(with: Data(body.prefix(length))) as? [String: Any]
+            else { respond(c, 400, ["error": "JSON invalide"]); return }
+            let r = startProjet(json)
+            if let id = r.id { respond(c, 200, ["id": id]) } else { respond(c, 400, ["error": r.error ?? "?"]) }
+        case ("GET", "/projet"):
+            respond(c, 200, projetStatus())
+        case ("POST", "/projet/stop"):
+            stopProjet()
+            respond(c, 200, ["ok": true])
         default:
             respond(c, 404, ["error": "inconnu"])
         }

@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""SilenceCut, mode « Tout le projet » : Claude monte à partir de tous les rushs d'un événement Final Cut.
+
+Lancé par le relais silencecut-bridge (hors sandbox) quand le panneau envoie un prompt (POST /projet) :
+
+  montage_projet.py run <job.json>            transcrit, demande le montage à Claude, écrit le FCPXML, l'ouvre dans Final Cut
+  montage_projet.py fcpxml <plan.json> <out>  (test) refait seulement le FCPXML d'un plan existant
+
+Python système, bibliothèque standard seulement.
+
+Étapes de `run` :
+1. Rushs : tous les fichiers vidéo de <bibliothèque>.fcpbundle/<événement>/Original Media (liens vers les vrais fichiers).
+2. Transcription mot à mot (ElevenLabs Scribe, clé ELEVEN_KEY), en cache.
+3. Claude Code (claude -p) lit les transcriptions et le prompt, écrit plan.json : un projet par montage voulu.
+4. Nettoyage automatique des hésitations dans chaque plan (euh, bégaiements, reprises, blancs), sauf "clean": false.
+5. FCPXML 1.11 : un projet par montage, dans la même bibliothèque et le même événement, ouvert dans Final Cut.
+
+L'avancement va dans status.json (servi au panneau par le relais, GET /projet), le détail dans <dossier du job>/log.txt.
+"""
+import json, os, re, sys, subprocess, hashlib, time, signal, unicodedata
+from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
+from urllib.parse import quote
+
+HOME = os.path.expanduser('~')
+SHARED = os.path.join(HOME, 'Library/Application Support/SilenceCut')
+HERE = os.path.dirname(os.path.realpath(__file__))
+VIDEO_EXT = ('.mov', '.mp4', '.m4v', '.mts', '.mxf')
+FILLERS = {'euh', 'heu', 'euhh', 'heuu', 'hum', 'hmm', 'hm', 'mmh', 'bah', 'beuh', 'ehm', 'em'}
+GAP = 0.30          # blanc plus long entre deux mots : coupé
+PAD_IN, PAD_OUT = 0.06, 0.14
+os.environ['PATH'] = ':'.join([os.path.join(HOME, '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin',
+                               os.environ.get('PATH', '/usr/bin:/bin')])
+
+
+def load_env(path):
+    out = {}
+    if os.path.exists(path):
+        for line in open(path):
+            m = re.match(r'^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*["\']?([^"\'#\n]*?)["\']?\s*(?:#.*)?$', line)
+            if m:
+                out[m.group(1)] = m.group(2).strip()
+    return out
+
+
+# Clé ElevenLabs : environnement, puis ~/Library/Application Support/SilenceCut/.env, puis le .env de setting-helper.
+ENV = {**load_env(os.path.expanduser('~/Dev/setting-helper/.env')), **load_env(os.path.join(SHARED, '.env')),
+       **{k: v for k, v in os.environ.items() if k.isupper()}}
+
+
+def eleven_key():
+    k = ENV.get('ELEVEN_KEY') or ENV.get('ELEVENLABS_API_KEY')
+    if not k:
+        raise RuntimeError(f"Pas de clé ElevenLabs : ajoute ELEVEN_KEY=... dans {os.path.join(SHARED, '.env')}")
+    return k
+
+
+def scribe_post(wav, model, lang='fra'):
+    import urllib.request, uuid
+    b = uuid.uuid4().hex
+    parts = []
+    for k, v in [('model_id', model), ('language_code', lang), ('timestamps_granularity', 'word'),
+                 ('diarize', 'true'), ('tag_audio_events', 'false')]:
+        parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    parts.append(f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\nContent-Type: audio/wav\r\n\r\n'.encode()
+                 + open(wav, 'rb').read() + b'\r\n')
+    parts.append(f'--{b}--\r\n'.encode())
+    req = urllib.request.Request('https://api.elevenlabs.io/v1/speech-to-text', data=b''.join(parts), method='POST',
+                                 headers={'xi-api-key': eleven_key(), 'Content-Type': f'multipart/form-data; boundary={b}'})
+    with urllib.request.urlopen(req, timeout=1200) as r:
+        return json.load(r)
+
+
+# ---------------------------------------------------------------- hésitations (repris du moteur montage-facecam)
+def norm(w):
+    w = unicodedata.normalize('NFD', w.lower().replace('’', "'"))
+    return re.sub(r"[^a-z0-9']", '', ''.join(c for c in w if unicodedata.category(c) != 'Mn'))
+
+
+KEEP_REP = {'tres', 'non', 'oui', 'nous', 'vous', 'si', 'plus', 'bien', 'vite'}
+STOP = {norm(w) for w in """le la les l' un une des de du d' à au aux et ou que qu' qui on a en ce c'est il ils elle je j' tu
+te t' me m' se s' ne n' pas plus mais pour par sur dans avec sans si est sont alors comme quand mon ma mes ton ta tes son sa
+ses notre nos votre vos leur ce cet cette ces tout tous très y va vais vas fait""".split()}
+
+
+def drop_stutters(ws):
+    """« pour, pour bien vendre », « les trois, les trois meilleures » : on garde la dernière prise."""
+    toks = [norm(w['w']) for w in ws]
+    drop, i = set(), 0
+    while i < len(ws):
+        for n in (4, 3, 2, 1):
+            if i + 2 * n <= len(ws) and toks[i:i + n] == toks[i + n:i + 2 * n] and all(toks[i:i + n]) \
+                    and not (n == 1 and toks[i] in KEEP_REP) and ws[i + n]['a'] - ws[i + n - 1]['b'] < 2.5 \
+                    and not re.search(r'[.?!…]$', ws[i + n - 1]['w']):
+                drop.update(range(i, i + n)); i += n; break
+        else:
+            i += 1
+    return [w for k, w in enumerate(ws) if k not in drop]
+
+
+def drop_restarts(ws):
+    """Reprises rapides (« et tu, et t'auras ») : 1 à 3 mots finis sur un mot outil, puis la même amorce reprise."""
+    toks = [norm(w['w']) for w in ws]
+    drop = set()
+    for i in range(len(ws)):
+        if i in drop or not toks[i]:
+            continue
+        for n in (3, 2, 1):
+            r = i + n
+            if r >= len(ws) or toks[r] != toks[i] or any(k in drop for k in range(i, r)):
+                continue
+            last = ws[r - 1]['w']
+            if re.search(r'[.?!…:]$', last) or ws[r]['a'] - ws[r - 1]['b'] > 1.5:
+                continue
+            if not re.search(r'[,…-]$', last) and ws[r]['a'] - ws[r - 1]['b'] < 0.15:
+                continue
+            if toks[i:r] == toks[r:r + n]:
+                continue
+            if toks[r - 1] in STOP or n == 1:
+                drop.update(range(i, r)); break
+    return [w for k, w in enumerate(ws) if k not in drop]
+
+LOG = None
+STATUS = {}
+CHILD = None        # process claude en cours, tué avec nous sur « Arrêter »
+
+
+def on_term(*_):
+    if CHILD and CHILD.poll() is None:
+        try:
+            os.killpg(CHILD.pid, signal.SIGTERM)
+        except OSError:
+            pass
+    if STATUS.get('id'):
+        status(done=True, ok=False, stage='Arrêté', detail='Arrêté.')
+    os._exit(15)
+
+
+def log(*a):
+    line = ' '.join(str(x) for x in a)
+    print(line, flush=True)
+    if LOG:
+        with open(LOG, 'a') as fh:
+            fh.write(time.strftime('%H:%M:%S ') + line + '\n')
+
+
+def status(**kw):
+    STATUS.update(kw, updatedAt=time.strftime('%Y-%m-%dT%H:%M:%S%z'))
+    tmp = os.path.join(SHARED, f'status.json.{os.getpid()}.tmp')
+    with open(tmp, 'w') as fh:
+        json.dump(STATUS, fh, ensure_ascii=False, indent=1)
+    os.replace(tmp, os.path.join(SHARED, 'status.json'))
+
+
+# ---------------------------------------------------------------- rushs
+def probe(path):
+    out = subprocess.run(['ffprobe', '-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', path],
+                         capture_output=True, text=True).stdout
+    j = json.loads(out or '{}')
+    v = next((s for s in j.get('streams', []) if s.get('codec_type') == 'video'), None)
+    a = next((s for s in j.get('streams', []) if s.get('codec_type') == 'audio'), None)
+    if not v:
+        return None
+    rate = snap_rate(v.get('avg_frame_rate') or v.get('r_frame_rate') or '25/1')
+    w, h = int(v.get('width', 1920)), int(v.get('height', 1080))
+    rot = v.get('tags', {}).get('rotate') or next((str(int(d.get('rotation', 0))) for d in v.get('side_data_list', [])
+                                                   if 'rotation' in d), '0')
+    if rot.lstrip('-') in ('90', '270'):
+        w, h = h, w
+    tc = (v.get('tags', {}).get('timecode') or j.get('format', {}).get('tags', {}).get('timecode')
+          or next((s.get('tags', {}).get('timecode') for s in j.get('streams', []) if s.get('tags', {}).get('timecode')), None))
+    return {'duration': float(j.get('format', {}).get('duration') or v.get('duration') or 0), 'rate': rate,
+            'width': w, 'height': h, 'audio': bool(a), 'channels': int(a.get('channels', 2)) if a else 0,
+            'audioRate': int(a.get('sample_rate', 48000)) if a else 48000, 'timecode': tc}
+
+
+STD_RATES = [Fraction(24000, 1001), Fraction(24), Fraction(25), Fraction(30000, 1001), Fraction(30),
+             Fraction(50), Fraction(60000, 1001), Fraction(60), Fraction(100), Fraction(120000, 1001), Fraction(120)]
+
+
+def snap_rate(s):
+    try:
+        n, d = (s.split('/') + ['1'])[:2]
+        r = Fraction(int(n), int(d) or 1)
+    except ValueError:
+        r = Fraction(25)
+    return min(STD_RATES, key=lambda x: abs(float(x) - float(r)))
+
+
+def tc_frames(tc, rate):
+    """Timecode de départ du fichier -> nombre d'images (drop frame géré pour 29,97 / 59,94)."""
+    if not tc:
+        return 0
+    m = re.match(r'(\d+):(\d+):(\d+)[:;.](\d+)', tc)
+    if not m:
+        return 0
+    hh, mm, ss, ff = map(int, m.groups())
+    nominal = round(float(rate))
+    frames = ((hh * 60 + mm) * 60 + ss) * nominal + ff
+    if ';' in tc and rate.denominator == 1001:
+        drop = 2 if nominal == 30 else 4
+        total_min = hh * 60 + mm
+        frames -= drop * (total_min - total_min // 10)
+    return frames
+
+
+def list_media(event_dir):
+    om = os.path.join(event_dir, 'Original Media')
+    found = []
+    for root, dirs, files in os.walk(om, followlinks=False):
+        dirs[:] = [d for d in dirs if not d.startswith('.')]
+        for f in sorted(files):
+            if f.startswith('.') or not f.lower().endswith(VIDEO_EXT):
+                continue
+            real = os.path.realpath(os.path.join(root, f))
+            if os.path.exists(real):
+                found.append(real)
+    seen, out = set(), []
+    for p in found:
+        if p not in seen:
+            seen.add(p); out.append(p)
+    return out
+
+
+# ---------------------------------------------------------------- transcription
+def transcribe(path, cache_dir):
+    st = os.stat(path)
+    key = hashlib.sha1(f'{path}|{st.st_size}|{int(st.st_mtime)}'.encode()).hexdigest()[:16]
+    dst = os.path.join(cache_dir, key + '.json')
+    if os.path.exists(dst):
+        return json.load(open(dst))
+    wav = os.path.join(cache_dir, key + '.wav')
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', path, '-map', '0:a:0', '-ac', '1', '-ar', '16000', wav],
+                   check=True, capture_output=True)
+    try:
+        import urllib.error
+        res = None
+        for model in ('scribe_v2', 'scribe_v1'):
+            try:
+                res = scribe_post(wav, model); break
+            except urllib.error.HTTPError as e:
+                if e.code in (400, 422) and model == 'scribe_v2':
+                    continue
+                raise RuntimeError(f'ElevenLabs HTTP {e.code}')
+    finally:
+        os.path.exists(wav) and os.remove(wav)
+    words = [{'w': w['text'].strip(), 'a': round(float(w['start']), 3), 'b': round(float(w['end']), 3),
+              's': w.get('speaker_id')} for w in res.get('words', []) if w.get('type') == 'word' and w['text'].strip()]
+    json.dump(words, open(dst, 'w'), ensure_ascii=False)
+    return words
+
+
+def phrases(words):
+    """Lignes lisibles : coupe aux fins de phrase et aux blancs de plus de 0,7 s."""
+    out, cur = [], []
+    for i, w in enumerate(words):
+        cur.append(w)
+        nxt = words[i + 1] if i + 1 < len(words) else None
+        if not nxt or re.search(r'[.?!…]$', w['w']) or nxt['a'] - w['b'] > 0.7:
+            out.append(cur); cur = []
+    return out
+
+
+def write_transcript(name, info, words, path):
+    head = (f"# {name}\nDurée {info['duration']:.2f} s · {info['width']}x{info['height']} · "
+            f"{float(info['rate']):.3g} i/s · {'son' if info['audio'] else 'SANS SON'}\n"
+            "# [début → fin] en secondes dans le fichier\n\n")
+    lines = [f"[{p[0]['a']:.2f} → {p[-1]['b']:.2f}] {' '.join(w['w'] for w in p)}" for p in phrases(words)]
+    open(path, 'w').write(head + ('\n'.join(lines) if lines else '(aucune parole)') + '\n')
+
+
+# ---------------------------------------------------------------- nettoyage des hésitations
+def clean_pieces(start, end, words, dur):
+    """Un passage choisi par Claude -> morceaux sans euh, bégaiements, reprises ni blancs."""
+    inside = [w for w in words if w['b'] > start + 0.02 and w['a'] < end - 0.02]
+    if not inside:
+        return [(start, end)]
+    kept = drop_restarts(drop_stutters(inside))
+    kept = [w for w in kept if norm(w['w']) not in FILLERS]
+    if not kept:
+        return []
+    pieces = []
+    for w in kept:
+        a = max(start, w['a'] - PAD_IN)
+        b = min(end, w['b'] + PAD_OUT)
+        if pieces and a - pieces[-1][1] < GAP - PAD_IN - PAD_OUT:
+            pieces[-1][1] = max(pieces[-1][1], b)
+        elif pieces and a <= pieces[-1][1]:
+            pieces[-1][1] = max(pieces[-1][1], b)
+        else:
+            pieces.append([a, b])
+    # un morceau collé au suivant (marge qui chevauche) : on coupe au milieu du blanc
+    for i in range(len(pieces) - 1):
+        if pieces[i][1] > pieces[i + 1][0]:
+            mid = (pieces[i][1] + pieces[i + 1][0]) / 2
+            pieces[i][1] = pieces[i + 1][0] = mid
+    return [(max(0, a), min(dur, b)) for a, b in pieces if b - a > 0.08]
+
+
+# ---------------------------------------------------------------- FCPXML
+def t_str(frames, rate):
+    """Nombre d'images -> temps rationnel FCPXML sur la grille de `rate`."""
+    v = Fraction(frames) / rate
+    return f'{v.numerator}/{v.denominator}s' if v.denominator != 1 else f'{v.numerator}s'
+
+
+def esc(s):
+    return (str(s).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;'))
+
+
+def file_url(p):
+    return 'file://' + quote(p)
+
+
+def build_fcpxml(plan, media, library_path, event_name):
+    """media : nom -> {path, info}. Écrit un projet par entrée de plan['projects']."""
+    used = {c['media'] for pr in plan['projects'] for c in pr['clips']}
+    formats, assets, res = {}, {}, []
+
+    def fmt_id(w, h, rate):
+        k = (w, h, rate)
+        if k not in formats:
+            formats[k] = f'r{len(formats) + 1}'
+        return formats[k]
+
+    for name in sorted(used):
+        i = media[name]['info']
+        fmt_id(i['width'], i['height'], i['rate'])
+    for n, name in enumerate(sorted(used)):
+        assets[name] = f'a{n + 1}'
+
+    projects_xml = []
+    for pr in plan['projects']:
+        first = media[pr['clips'][0]['media']]['info']
+        seq_rate = first['rate']
+        seq_fmt = fmt_id(first['width'], first['height'], seq_rate)
+        offset, spine = 0, []
+        for c in pr['clips']:
+            i = media[c['media']]['info']
+            tc0 = tc_frames(i['timecode'], i['rate'])
+            for a, b in c['pieces']:
+                fa = round(a * i['rate'])                         # début sur la grille du rush
+                nd = max(1, round((b - a) * seq_rate))            # durée sur la grille du projet
+                spine.append(f'        <asset-clip ref="{assets[c["media"]]}" name="{esc(os.path.splitext(c["media"])[0])}" '
+                             f'offset="{t_str(offset, seq_rate)}" start="{t_str(tc0 + fa, i["rate"])}" '
+                             f'duration="{t_str(nd, seq_rate)}" tcFormat="NDF"/>')
+                offset += nd
+        projects_xml.append(
+            f'      <project name="{esc(pr["name"])}">\n'
+            f'       <sequence format="{seq_fmt}" duration="{t_str(offset, seq_rate)}" tcStart="0s" tcFormat="NDF" '
+            f'audioLayout="stereo" audioRate="48k">\n        <spine>\n' + '\n'.join(spine) +
+            '\n        </spine>\n       </sequence>\n      </project>')
+
+    for (w, h, rate), fid in formats.items():
+        res.append(f'    <format id="{fid}" frameDuration="{t_str(1, rate)}" width="{w}" height="{h}"/>')
+    for name, aid in assets.items():
+        m = media[name]; i = m['info']
+        tc0 = tc_frames(i['timecode'], i['rate'])
+        audio = (f' hasAudio="1" audioSources="1" audioChannels="{i["channels"]}" audioRate="{i["audioRate"]}"'
+                 if i['audio'] else '')
+        res.append(f'    <asset id="{aid}" name="{esc(os.path.splitext(name)[0])}" start="{t_str(tc0, i["rate"])}" '
+                   f'duration="{t_str(int(i["duration"] * i["rate"]), i["rate"])}" hasVideo="1"{audio} '
+                   f'format="{fmt_id(i["width"], i["height"], i["rate"])}">\n'
+                   f'      <media-rep kind="original-media" src="{file_url(m["path"])}"/>\n    </asset>')
+
+    lib = f' location="{file_url(library_path.rstrip("/") + "/")}"' if library_path else ''
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n<fcpxml version="1.11">\n  <resources>\n'
+            + '\n'.join(res) + f'\n  </resources>\n  <library{lib}>\n    <event name="{esc(event_name)}">\n'
+            + '\n'.join(projects_xml) + '\n    </event>\n  </library>\n</fcpxml>\n')
+
+
+# ---------------------------------------------------------------- plan
+def check_plan(plan, media):
+    """Garde les clips valides, renvoie la liste des problèmes."""
+    problems = []
+    if not isinstance(plan.get('projects'), list) or not plan['projects']:
+        raise ValueError('plan.json ne contient aucun projet')
+    lower = {k.lower(): k for k in media}
+    for pr in plan['projects']:
+        pr['name'] = str(pr.get('name') or 'Montage Claude').strip()[:120]
+        ok = []
+        for c in pr.get('clips', []):
+            name = lower.get(str(c.get('media', '')).lower()) or lower.get(os.path.basename(str(c.get('media', ''))).lower())
+            if not name:
+                problems.append(f"{pr['name']} : rush inconnu « {c.get('media')} »"); continue
+            dur = media[name]['info']['duration']
+            try:
+                a, b = max(0.0, float(c['start'])), min(dur, float(c['end']))
+            except (KeyError, TypeError, ValueError):
+                problems.append(f"{pr['name']} : bornes illisibles sur {name}"); continue
+            if b - a < 0.1:
+                problems.append(f"{pr['name']} : passage vide sur {name} ({a:.2f} → {b:.2f})"); continue
+            ok.append({'media': name, 'start': a, 'end': b, 'clean': c.get('clean', pr.get('clean', True))})
+        pr['clips'] = ok
+    plan['projects'] = [p for p in plan['projects'] if p['clips']]
+    if not plan['projects']:
+        raise ValueError('aucun projet utilisable dans plan.json : ' + '; '.join(problems[:5]))
+    return problems
+
+
+def apply_cleaning(plan, media, words):
+    for pr in plan['projects']:
+        for c in pr['clips']:
+            dur = media[c['media']]['info']['duration']
+            c['pieces'] = (clean_pieces(c['start'], c['end'], words.get(c['media'], []), dur) if c['clean']
+                           else [(c['start'], c['end'])])
+        pr['clips'] = [c for c in pr['clips'] if c['pieces']]
+        pr['duration'] = round(sum(b - a for c in pr['clips'] for a, b in c['pieces']), 2)
+
+
+# ---------------------------------------------------------------- Claude
+def ask_claude(job, workdir, names):
+    system = open(os.path.join(HERE, 'montage_projet.md')).read()
+    listing = '\n'.join(f'- transcripts/{os.path.splitext(n)[0]}.txt  (rush « {n} »)' for n in names)
+    prompt = (f"Demande de Nathan, depuis Final Cut (événement « {job.get('event')} », projet ouvert "
+              f"« {job.get('project') or '-'} ») :\n\n{job['prompt'].strip()}\n\n"
+              f"Rushs de l'événement ({len(names)}), un fichier de transcription par rush dans ce dossier :\n{listing}\n\n"
+              "Lis rushs.json puis les transcriptions, et écris plan.json comme décrit dans tes instructions.")
+    # Comme le reste de SilenceCut : Opus en effort moyen, abonnement Claude (jamais une clé API), sans réglages ni MCP.
+    # Claude ne peut que lire les transcriptions et écrire plan.json dans le dossier du job.
+    cmd = ['claude', '-p', prompt, '--model', 'opus', '--effort', 'medium', '--append-system-prompt', system,
+           '--tools', 'Read,Write,Edit,Glob,Grep', '--allowedTools', 'Read', 'Write', 'Edit', 'Glob', 'Grep',
+           '--permission-mode', 'acceptEdits', '--strict-mcp-config', '--setting-sources', '',
+           '--disable-slash-commands', '--no-session-persistence', '--output-format', 'json']
+    log('claude -p … (cwd', workdir + ')')
+    global CHILD
+    env = {k: v for k, v in os.environ.items() if k != 'ANTHROPIC_API_KEY'}
+    p = CHILD = subprocess.Popen(cmd, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 start_new_session=True, env=env)
+    try:
+        out, err = p.communicate(timeout=45 * 60)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGTERM)
+        raise RuntimeError('Claude a mis plus de 45 min')
+    open(os.path.join(workdir, 'claude-output.json'), 'w').write(out)
+    if err.strip():
+        log('stderr claude :', err[-1500:])
+    try:
+        res = json.loads(out)
+    except json.JSONDecodeError:
+        res = {}
+    if p.returncode or res.get('is_error'):
+        raise RuntimeError('Claude a échoué : ' + str(res.get('result') or err or out)[-400:])
+    return res
+
+
+# ---------------------------------------------------------------- run
+def cmd_run(job_path):
+    global LOG
+    signal.signal(signal.SIGTERM, on_term)
+    job = json.load(open(job_path))
+    jid = job['id']
+    workdir = os.path.join(SHARED, 'projets', jid)
+    os.makedirs(os.path.join(workdir, 'transcripts'), exist_ok=True)
+    os.makedirs(os.path.join(workdir, 'mots'), exist_ok=True)
+    LOG = os.path.join(workdir, 'log.txt')
+    STATUS.update(id=jid, prompt=job['prompt'], done=False, ok=False, projects=[], workdir=workdir)
+    try:
+        lib = job.get('libraryPath') or ''
+        event_dir = job.get('eventPath') or os.path.join(lib, job.get('event', ''))
+        if not os.path.isdir(event_dir):
+            raise RuntimeError(f"Dossier de l'événement introuvable : {event_dir}")
+        status(stage='Recherche des rushs', detail=job.get('event', ''))
+        paths = list_media(event_dir)
+        if not paths:
+            raise RuntimeError(f"Aucun rush vidéo dans l'événement « {job.get('event')} ».")
+        media = {}
+        for p in paths:
+            info = probe(p)
+            if not info:
+                continue
+            name = os.path.basename(p)
+            if name in media:                                      # même nom dans deux dossiers
+                name = f"{os.path.basename(os.path.dirname(p))}-{name}"
+            media[name] = {'path': p, 'info': info}
+        log(len(media), 'rushs :', ', '.join(media))
+
+        cache = os.path.join(SHARED, 'projets', 'cache')
+        os.makedirs(cache, exist_ok=True)
+        words, done = {}, [0]
+        speaking = [n for n in media if media[n]['info']['audio']]
+        status(stage='Transcription', detail=f'0 / {len(speaking)} rushs')
+
+        def one(n):
+            try:
+                w = transcribe(media[n]['path'], cache)
+            except Exception as e:                                   # noqa: BLE001
+                log('transcription impossible', n, e); w = []
+            done[0] += 1
+            status(stage='Transcription', detail=f'{done[0]} / {len(speaking)} rushs')
+            return n, w
+
+        with ThreadPoolExecutor(4) as ex:
+            for n, w in ex.map(one, speaking):
+                words[n] = w
+        for n, m in media.items():
+            stem = os.path.splitext(n)[0]
+            write_transcript(n, m['info'], words.get(n, []), os.path.join(workdir, 'transcripts', stem + '.txt'))
+            json.dump([[w['w'], w['a'], w['b']] for w in words.get(n, [])],
+                      open(os.path.join(workdir, 'mots', stem + '.json'), 'w'), ensure_ascii=False)
+        json.dump([{'media': n, 'duree': round(m['info']['duration'], 2), 'son': m['info']['audio'],
+                    'format': f"{m['info']['width']}x{m['info']['height']}", 'mots': len(words.get(n, []))}
+                   for n, m in media.items()], open(os.path.join(workdir, 'rushs.json'), 'w'), ensure_ascii=False, indent=1)
+
+        status(stage='Claude prépare le montage', detail=f'{len(media)} rushs transcrits')
+        plan_path = os.path.join(workdir, 'plan.json')
+        if os.path.exists(plan_path):
+            os.remove(plan_path)
+        res = ask_claude(job, workdir, list(media))
+        if not os.path.exists(plan_path):
+            raise RuntimeError("Claude n'a pas écrit de plan : " + str(res.get('result', ''))[-300:])
+        plan = json.load(open(plan_path))
+        problems = check_plan(plan, media)
+        for p in problems:
+            log('plan :', p)
+
+        status(stage='Coupes et nettoyage', detail=f"{len(plan['projects'])} montages")
+        apply_cleaning(plan, media, words)
+        json.dump(plan, open(os.path.join(workdir, 'plan-final.json'), 'w'), ensure_ascii=False, indent=1)
+        xml = build_fcpxml(plan, media, lib, job.get('event') or os.path.basename(event_dir))
+        safe = re.sub(r'[^\w\- ]+', '', job.get('event') or 'montage').strip() or 'montage'
+        out = os.path.join(workdir, f'{safe} - SilenceCut.fcpxml')
+        open(out, 'w').write(xml)
+
+        status(stage='Import dans Final Cut', detail=os.path.basename(out))
+        if not os.environ.get('SILENCECUT_NO_OPEN'):
+            subprocess.run(['open', '-b', job.get('finalCut') or 'com.apple.FinalCutApp', out], check=False)
+        summary = str(plan.get('summary') or res.get('result') or '').strip()
+        status(done=True, ok=True, stage='Terminé', fcpxml=out, problems=problems, summary=summary[:1200],
+               detail=f"{len(plan['projects'])} projet(s) envoyé(s) dans « {job.get('event')} »",
+               projects=[{'name': p['name'], 'duration': p['duration']} for p in plan['projects']])
+        log('OK', out)
+    except Exception as e:                                           # noqa: BLE001
+        log('ERREUR', repr(e))
+        status(done=True, ok=False, stage='Erreur', detail=str(e)[:600])
+        raise SystemExit(1)
+
+
+def cmd_fcpxml(plan_path, out):
+    plan = json.load(open(plan_path))
+    media = {}
+    for pr in plan['projects']:
+        for c in pr['clips']:
+            media.setdefault(os.path.basename(c['path']), {'path': c['path'], 'info': probe(c['path'])})
+            c['media'] = os.path.basename(c['path'])
+            c.setdefault('pieces', [(c['start'], c['end'])])
+    open(out, 'w').write(build_fcpxml(plan, media, plan.get('library', ''), plan.get('event', 'Test')))
+    print(out)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) >= 3 and sys.argv[1] == 'run':
+        cmd_run(sys.argv[2])
+    elif len(sys.argv) >= 4 and sys.argv[1] == 'fcpxml':
+        cmd_fcpxml(sys.argv[2], sys.argv[3])
+    else:
+        print(__doc__); sys.exit(2)

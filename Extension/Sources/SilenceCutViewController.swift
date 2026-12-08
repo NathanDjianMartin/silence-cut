@@ -366,6 +366,8 @@ struct DragSource: NSViewRepresentable {
 /// Root view: header, then the clip, the cuts to make, the result and the export, in reading order.
 struct PanelView: View {
     @ObservedObject var model: PanelModel
+    @StateObject private var projet = ProjetModel()
+    @AppStorage("panelScope") private var scope = PanelScope.clip
     @State private var targeted = false
     @State private var showSilenceSettings = false
     @State private var filter = Filter.removed
@@ -374,11 +376,15 @@ struct PanelView: View {
         VStack(spacing: 0) {
             header
             Form {
-                clipSection
-                if let profile = model.profile {
-                    cutsSection(profile)
-                    resultSection(profile)
-                    exportSection(profile)
+                if scope == .projet {
+                    ProjetView(model: projet)
+                } else {
+                    clipSection
+                    if let profile = model.profile {
+                        cutsSection(profile)
+                        resultSection(profile)
+                        exportSection(profile)
+                    }
                 }
             }
             .formStyle(.grouped)
@@ -386,11 +392,15 @@ struct PanelView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .frame(minWidth: 320, minHeight: 460)
-        .onDrop(of: [.item], isTargeted: $targeted) { model.handleDrop($0) }
+        .onDrop(of: [.item], isTargeted: $targeted) { scope == .clip && model.handleDrop($0) }
     }
 
     private var header: some View {
         HStack(spacing: 8) {
+            Picker("Mode", selection: $scope) {
+                ForEach(PanelScope.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
             Spacer()
             Button { model.showSettings.toggle() } label: {
                 Image(systemName: model.bridgeOK == false ? "exclamationmark.triangle" : "gearshape")
