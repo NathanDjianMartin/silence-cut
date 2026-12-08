@@ -17,7 +17,7 @@ Python système, bibliothèque standard seulement.
 
 L'avancement va dans status.json (servi au panneau par le relais, GET /projet), le détail dans <dossier du job>/log.txt.
 """
-import json, os, re, sys, subprocess, hashlib, time, signal, unicodedata
+import json, os, re, sys, subprocess, hashlib, time, signal, unicodedata, threading
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from urllib.parse import quote
@@ -144,12 +144,16 @@ def log(*a):
             fh.write(time.strftime('%H:%M:%S ') + line + '\n')
 
 
+STATUS_LOCK = threading.Lock()   # les transcriptions en parallèle écrivent l'avancement en même temps
+
+
 def status(**kw):
-    STATUS.update(kw, updatedAt=time.strftime('%Y-%m-%dT%H:%M:%S%z'))
-    tmp = os.path.join(SHARED, f'status.json.{os.getpid()}.tmp')
-    with open(tmp, 'w') as fh:
-        json.dump(STATUS, fh, ensure_ascii=False, indent=1)
-    os.replace(tmp, os.path.join(SHARED, 'status.json'))
+    with STATUS_LOCK:
+        STATUS.update(kw, updatedAt=time.strftime('%Y-%m-%dT%H:%M:%S%z'))
+        tmp = os.path.join(SHARED, f'status.json.{os.getpid()}.{threading.get_ident()}.tmp')
+        with open(tmp, 'w') as fh:
+            json.dump(STATUS, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, os.path.join(SHARED, 'status.json'))
 
 
 # ---------------------------------------------------------------- rushs
@@ -513,7 +517,8 @@ def cmd_run(job_path):
                 w = transcribe(media[n]['path'], cache)
             except Exception as e:                                   # noqa: BLE001
                 log('transcription impossible', n, e); w = []
-            done[0] += 1
+            with STATUS_LOCK:
+                done[0] += 1
             status(stage='Transcription', detail=f'{done[0]} / {len(speaking)} rushs')
             return n, w
 
