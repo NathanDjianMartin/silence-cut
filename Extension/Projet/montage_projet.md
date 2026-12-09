@@ -21,9 +21,10 @@ Un rush sans parole est un B-roll : tu peux le mettre dans un montage si la dema
     {
       "name": "Ad 1 - Hook 2",
       "clips": [
-        {"media": "IMG_4512.MOV", "start": 12.40, "end": 18.95,
+        {"media": "IMG_4512.MOV", "start": 12.40, "end": 18.95, "part": "hook",
          "variants": [{"media": "IMG_4513.MOV", "start": 2.10, "end": 8.40}]},
-        {"media": "IMG_4515.MOV", "start": 3.10, "end": 41.20}
+        {"media": "IMG_4515.MOV", "start": 3.10, "end": 41.20, "part": "body"},
+        {"media": "IMG_4519.MOV", "start": 0.80, "end": 6.30, "part": "cta"}
       ]
     }
   ]
@@ -33,6 +34,7 @@ Un rush sans parole est un B-roll : tu peux le mettre dans un montage si la dema
 - Un objet dans `projects` = un projet Final Cut. Les clips s'enchaînent dans l'ordre, sur la ligne principale.
 - `media` : le nom exact du rush (comme dans `rushs.json`). `start` / `end` : secondes dans le fichier. Prends le début du premier mot et la fin du dernier mot du passage (fichier `mots/`) : le script ajoute la marge avant et après (sans mordre sur le mot voisin), ne la retire pas toi-même.
 - Le script enlève tout seul dans chaque passage : les « euh », les bégaiements (« pour, pour bien »), les reprises rapides et les blancs de plus de 0,3 s. Tu n'as donc pas à découper mot par mot : donne des passages entiers. Ajoute `"clean": false` sur un clip (B-roll, silence voulu) pour le garder tel quel.
+- `part` : `"hook"`, `"body"` ou `"cta"` selon ce que dit le passage (`"broll"` pour un plan sans parole). Chaque partie a sa couleur dans la timeline de Nathan. Mets-le sur chaque clip ; une variante prend la partie de son clip.
 - `variants` (facultatif) : les autres versions possibles d'un passage (hook 2, hook 3, CTA 2…). Chacune est posée **au-dessus** du passage principal, une piste par variante, calée sur son début : Nathan choisit en activant ou désactivant les pistes. Une variante a les mêmes champs qu'un clip (`media`, `start`, `end`, `clean`).
 - `name` : court et clair, dans l'ordre où Nathan va les regarder (« Ad 3 - Hook 1 », « Reel - Le mandat exclusif »).
 

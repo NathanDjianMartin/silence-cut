@@ -14,7 +14,7 @@ mkdir -p "$OUT/Contents/Resources" && cp Assets/AppIcon.icns "$OUT/Contents/Reso
 mkdir -p "$OUT/Contents/Helpers"
 swiftc -O -target arm64-apple-macos26.0 -o "$OUT/Contents/Helpers/silencecut-bridge" Bridge/main.swift
 # Mode « Tout le projet » : script lancé par le relais, et les consignes données à Claude.
-cp Projet/montage_projet.py Projet/montage_projet.md "$OUT/Contents/Resources/"
+cp Projet/montage_projet.py Projet/montage_projet.md Projet/effets_lumix.xml "$OUT/Contents/Resources/"
 
 APPEX="$OUT/Contents/PlugIns/SilenceCutExt.appex"
 swiftc -O -target arm64-apple-macos26.0 -application-extension -parse-as-library \

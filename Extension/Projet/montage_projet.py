@@ -175,8 +175,21 @@ def probe(path):
     tc = (v.get('tags', {}).get('timecode') or j.get('format', {}).get('tags', {}).get('timecode')
           or next((s.get('tags', {}).get('timecode') for s in j.get('streams', []) if s.get('tags', {}).get('timecode')), None))
     return {'duration': float(j.get('format', {}).get('duration') or v.get('duration') or 0), 'rate': rate,
+            'lumix': is_lumix(path),
             'width': w, 'height': h, 'rawW': raw_w, 'rawH': raw_h, 'audio': bool(a), 'channels': int(a.get('channels', 2)) if a else 0,
             'audioRate': int(a.get('sample_rate', 48000)) if a else 48000, 'timecode': tc}
+
+
+def is_lumix(path):
+    """Rush tourné au Lumix : bloc Panasonic « PANA » dans l'en-tête du fichier (nom P1xxxxxx.MP4 sinon)."""
+    try:
+        with open(path, 'rb') as fh:
+            head = fh.read(4 << 20)
+        if b'PANA' in head and b'DC-' in head:
+            return True
+    except OSError:
+        pass
+    return bool(re.fullmatch(r'P\d{7}\.MP4', os.path.basename(path), re.I))
 
 
 STD_RATES = [Fraction(24000, 1001), Fraction(24), Fraction(25), Fraction(30000, 1001), Fraction(30),
@@ -356,6 +369,56 @@ def chosen_format(size, rate):
     return dims, fr
 
 
+def asset_dims(info):
+    """Dimensions déclarées pour un rush : celles du fichier, avant rotation."""
+    return info.get('rawW', info['width']), info.get('rawH', info['height'])
+
+
+def lumix_effects(n_res):
+    """Favoris « DLog + exterior » et « Voice compressor » (Projet/effets_lumix.xml, copiés d'un export Final Cut)."""
+    path = os.path.join(HERE, 'effets_lumix.xml')
+    if not os.path.exists(path):
+        log('effets_lumix.xml absent : plans Lumix sans LUT ni compresseur')
+        return None
+    ids = {'LUT': f'fx{n_res}', 'COMP': f'fx{n_res + 1}'}
+    txt = re.sub(r'<!--.*?-->', '', open(path).read(), flags=re.S)
+    txt = txt.replace('{LUT}', ids['LUT']).replace('{COMP}', ids['COMP'])
+    blocks = re.findall(r'<effect [^>]*/>|<adjust-volume [^>]*/>|<filter-video .*?</filter-video>|<filter-audio .*?</filter-audio>',
+                        txt, re.S)
+    return {'resources': [b for b in blocks if b.startswith('<effect ')],
+            'intrinsic': [b for b in blocks if b.startswith('<adjust-volume')],
+            'filters': [b for b in blocks if b.startswith('<filter-')]}
+
+
+def conform_xml(info, seq):
+    """Remplir le cadre de la séquence. Rush tourné à la verticale (rotation 90°, Lumix 2:3 en 9:16) : importé en FCPXML,
+    Final Cut le pose comme « Adapter » malgré « Remplir » (bandes en haut et en bas, vérifié le 09/12/2026), on ajoute
+    l'agrandissement qui manque (x1,185 pour du 2:3 en 9:16)."""
+    out = ['<adjust-conform type="fill"/>']
+    if seq and info.get('rawW', info['width']) != info['width']:
+        w, h = info['width'], info['height']
+        sw, sh = seq
+        k = max(sw / w, sh / h) / min(sw / w, sh / h)
+        if k > 1.001:
+            out.append(f'<adjust-transform scale="{k:.4f} {k:.4f}"/>')
+    return out
+
+
+def clip_xml(ref, media_name, info, part, offset, start, duration, effects, ind, lanes=(), seq=None):
+    """Un asset-clip : rôle Hook / Body / CTA (vidéo et audio : la couleur du clip suit le rôle audio), cadre rempli,
+    effets Lumix, variantes empilées (lanes)."""
+    role = f' videoRole="{esc(part)}" audioRole="{esc(part)}"' if part else ''
+    body = [ind + '  ' + x for x in conform_xml(info, seq)]
+    lumix = info.get('lumix') and effects
+    if lumix:
+        body += [ind + '  ' + x for x in effects['intrinsic']]
+    body += list(lanes)
+    if lumix:
+        body += [ind + '  ' + x for x in effects['filters']]
+    return (f'{ind}<asset-clip ref="{ref}" name="{esc(os.path.splitext(media_name)[0])}" offset="{offset}" '
+            f'start="{start}" duration="{duration}"{role} tcFormat="NDF">\n' + '\n'.join(body) + f'\n{ind}</asset-clip>')
+
+
 def build_fcpxml(plan, media, library_path, event_name, size=None, rate=None):
     """media : nom -> {path, info}. Écrit un projet par entrée de plan['projects']. size / rate : format de séquence
     choisi dans le panneau (sinon d'après le premier rush)."""
@@ -371,15 +434,22 @@ def build_fcpxml(plan, media, library_path, event_name, size=None, rate=None):
 
     for name in sorted(used):
         i = media[name]['info']
-        fmt_id(i.get('rawW', i['width']), i.get('rawH', i['height']), i['rate'])
+        fmt_id(*asset_dims(i), i['rate'])
     for n, name in enumerate(sorted(used)):
         assets[name] = f'a{n + 1}'
+
+    lumix_used = any(media[x['media']]['info'].get('lumix') for pr in plan['projects'] for c in pr['clips']
+                     for x in [c] + c.get('variants', []))
+    effects = lumix_effects(1) if lumix_used else None
+    if effects:
+        res.extend('    ' + e for e in effects['resources'])
 
     projects_xml = []
     for pr in plan['projects']:
         first = media[pr['clips'][0]['media']]['info']
         seq_rate = fixed_rate or first['rate']
-        seq_fmt = fmt_id(*(dims or seq_size(first)), seq_rate)
+        seq_dims = dims or seq_size(first)
+        seq_fmt = fmt_id(*seq_dims, seq_rate)
         offset, spine = 0, []
         for c in pr['clips']:
             i = media[c['media']]['info']
@@ -388,8 +458,6 @@ def build_fcpxml(plan, media, library_path, event_name, size=None, rate=None):
                 fa = math.floor(a * i['rate'] + 1e-6)             # début arrondi vers l'avant : on ne rogne pas le mot
                 nd = max(1, math.ceil((b - fa / i['rate']) * seq_rate - 1e-6))   # durée sur la grille du projet
                 start = t_str(tc0 + fa, i['rate'])
-                head = (f'        <asset-clip ref="{assets[c["media"]]}" name="{esc(os.path.splitext(c["media"])[0])}" '
-                        f'offset="{t_str(offset, seq_rate)}" start="{start}" duration="{t_str(nd, seq_rate)}" tcFormat="NDF"')
                 lanes = []
                 if k == 0:
                     # Variantes de ce passage : chacune dans son scénario connecté, une piste au-dessus de l'autre,
@@ -401,17 +469,14 @@ def build_fcpxml(plan, media, library_path, event_name, size=None, rate=None):
                         for va, vb in v['pieces']:
                             vfa = math.floor(va * vi['rate'] + 1e-6)
                             vd = max(1, math.ceil((vb - vfa / vi['rate']) * seq_rate - 1e-6))
-                            inner.append(f'            <asset-clip ref="{assets[v["media"]]}" '
-                                         f'name="{esc(os.path.splitext(v["media"])[0])}" offset="{t_str(vo, seq_rate)}" '
-                                         f'start="{t_str(vtc + vfa, vi["rate"])}" '
-                                         f'duration="{t_str(vd, seq_rate)}" tcFormat="NDF">'
-                                         f'<adjust-conform type="fill"/></asset-clip>')
+                            inner.append(clip_xml(assets[v['media']], v['media'], vi, v.get('part'),
+                                                  t_str(vo, seq_rate), t_str(vtc + vfa, vi['rate']),
+                                                  t_str(vd, seq_rate), effects, '            ', seq=seq_dims))
                             vo += vd
                         lanes.append(f'          <spine lane="{lane}" offset="{start}">\n' + '\n'.join(inner)
                                      + '\n          </spine>')
-                # remplissage : un rush 3:2 posé dans une séquence 9:16 ou 16:9 remplit le cadre, sans bandes noires
-                spine.append(head + '>\n          <adjust-conform type="fill"/>\n' + ''.join(l + '\n' for l in lanes)
-                             + '        </asset-clip>')
+                spine.append(clip_xml(assets[c['media']], c['media'], i, c.get('part'), t_str(offset, seq_rate),
+                                      start, t_str(nd, seq_rate), effects, '        ', lanes, seq_dims))
                 offset += nd
         projects_xml.append(
             f'      <project name="{esc(pr["name"])}">\n'
@@ -429,7 +494,7 @@ def build_fcpxml(plan, media, library_path, event_name, size=None, rate=None):
                  if i['audio'] else '')
         res.append(f'    <asset id="{aid}" name="{esc(os.path.splitext(name)[0])}" start="{t_str(tc0, i["rate"])}" '
                    f'duration="{t_str(int(i["duration"] * i["rate"]), i["rate"])}" hasVideo="1"{audio} '
-                   f'format="{fmt_id(i.get("rawW", i["width"]), i.get("rawH", i["height"]), i["rate"])}">\n'
+                   f'format="{fmt_id(*asset_dims(i), i["rate"])}">\n'
                    f'      <media-rep kind="original-media" src="{file_url(m["path"])}"/>\n    </asset>')
 
     lib = f' location="{file_url(library_path.rstrip("/") + "/")}"' if library_path else ''
@@ -439,6 +504,11 @@ def build_fcpxml(plan, media, library_path, event_name, size=None, rate=None):
 
 
 # ---------------------------------------------------------------- plan
+# Partie du montage -> rôle vidéo Final Cut (chaque rôle a sa couleur dans la timeline).
+PARTS = {'hook': 'Hook', 'body': 'Body', 'corps': 'Body', 'cta': 'CTA', 'call to action': 'CTA', 'broll': 'B-roll',
+         'b-roll': 'B-roll'}
+
+
 def check_plan(plan, media):
     """Garde les clips valides, renvoie la liste des problèmes."""
     problems = []
@@ -458,7 +528,8 @@ def check_plan(plan, media):
                 problems.append(f"{pr['name']} : bornes illisibles sur {name}"); return None
             if b - a < 0.1:
                 problems.append(f"{pr['name']} : passage vide sur {name} ({a:.2f} → {b:.2f})"); return None
-            return {'media': name, 'start': a, 'end': b, 'clean': c.get('clean', pr.get('clean', True))}
+            return {'media': name, 'start': a, 'end': b, 'clean': c.get('clean', pr.get('clean', True)),
+                    'part': PARTS.get(str(c.get('part') or '').strip().lower())}
 
         ok = []
         for c in pr.get('clips', []):
@@ -466,6 +537,8 @@ def check_plan(plan, media):
             if v:
                 # variantes : autres prises possibles de ce passage (autre hook, autre CTA), empilées au-dessus
                 v['variants'] = [x for x in (valid(w) for w in c.get('variants') or [] if isinstance(w, dict)) if x]
+                for x in v['variants']:
+                    x['part'] = x['part'] or v['part']          # une variante de hook reste un hook
                 ok.append(v)
         pr['clips'] = ok
     plan['projects'] = [p for p in plan['projects'] if p['clips']]
