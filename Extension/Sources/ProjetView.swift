@@ -1,4 +1,6 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 import ProExtensionHost
 
 // Mode « Tout le projet » : un prompt libre sur tous les rushs de l'événement du projet ouvert dans la timeline.
@@ -103,6 +105,10 @@ final class ProjetModel: ObservableObject {
     @Published var prompt = UserDefaults.standard.string(forKey: "projetPrompt") ?? "" {
         didSet { UserDefaults.standard.set(prompt, forKey: "projetPrompt") }
     }
+    /// Fichiers joints au prompt (chemins). Le relais les passe au script, qui les copie pour que Claude les lise.
+    @Published var files = UserDefaults.standard.stringArray(forKey: "projetFiles") ?? [] {
+        didSet { UserDefaults.standard.set(files, forKey: "projetFiles") }
+    }
     @Published var place: FinalCutPlace?          // timeline active, quand Final Cut en donne une
     @Published var events: [OpenEvent] = []
     /// Événement choisi (chemin du dossier). Suit la timeline active quand elle change.
@@ -158,7 +164,7 @@ final class ProjetModel: ObservableObject {
         error = ""
         var job: [String: Any] = ["prompt": text, "libraryPath": ev.libraryPath, "eventPath": ev.eventPath,
                                   "event": ev.event, "finalCut": place?.bundleId ?? ev.finalCut,
-                                  "size": size.rawValue, "rate": rate.rawValue]
+                                  "size": size.rawValue, "rate": rate.rawValue, "files": files]
         if let p = place, p.eventPath == ev.eventPath, let name = p.project { job["project"] = name }
         Task {
             do {
@@ -176,6 +182,20 @@ final class ProjetModel: ObservableObject {
             }
             refresh()
         }
+    }
+
+    func addFiles(_ urls: [URL]) {
+        for u in urls where u.isFileURL && !files.contains(u.path) { files.append(u.path) }
+    }
+
+    func chooseFiles() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Joindre"
+        guard panel.runModal() == .OK else { return }
+        addFiles(panel.urls)
     }
 
     func stop() {
@@ -212,7 +232,23 @@ struct ProjetView: View {
                 .scrollContentBackground(.hidden)
                 .frame(minHeight: 110, maxHeight: 240)
                 .disabled(model.running)
+                .dropDestination(for: URL.self) { urls, _ in model.addFiles(urls); return !urls.isEmpty }
+            ForEach(model.files, id: \.self) { path in
+                HStack(spacing: 6) {
+                    Image(systemName: "doc").foregroundStyle(.secondary)
+                    Text((path as NSString).lastPathComponent).lineLimit(1).truncationMode(.middle).help(path)
+                    if !FileManager.default.fileExists(atPath: path) {
+                        Text("introuvable").font(.caption).foregroundStyle(.orange)
+                    }
+                    Spacer()
+                    Button { model.files.removeAll { $0 == path } } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless).foregroundStyle(.secondary)
+                        .disabled(model.running)
+                }
+            }
             HStack {
+                Button { model.chooseFiles() } label: { Label("Joindre des fichiers", systemImage: "paperclip") }
+                    .disabled(model.running)
                 Spacer()
                 if model.running {
                     Button("Arrêter") { model.stop() }

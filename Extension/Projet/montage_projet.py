@@ -17,7 +17,7 @@ Python système, bibliothèque standard seulement.
 
 L'avancement va dans status.json (servi au panneau par le relais, GET /projet), le détail dans <dossier du job>/log.txt.
 """
-import json, os, re, sys, subprocess, hashlib, time, signal, unicodedata, threading
+import json, os, re, sys, shutil, subprocess, hashlib, time, signal, unicodedata, threading
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from urllib.parse import quote
@@ -467,11 +467,37 @@ def apply_cleaning(plan, media, words):
 
 
 # ---------------------------------------------------------------- Claude
+def attach_files(job, workdir):
+    """Copie les fichiers joints au prompt dans fichiers/ du job, où Claude peut les lire."""
+    out = []
+    for src in job.get('files') or []:
+        if not os.path.isfile(src):
+            log('fichier joint introuvable :', src)
+            continue
+        os.makedirs(os.path.join(workdir, 'fichiers'), exist_ok=True)
+        base, ext = os.path.splitext(os.path.basename(src))
+        name, n = base + ext, 2
+        while name in out:
+            name, n = f'{base} ({n}){ext}', n + 1
+        try:
+            shutil.copy2(src, os.path.join(workdir, 'fichiers', name))
+        except OSError as e:
+            log('fichier joint illisible :', src, e)
+            continue
+        out.append(name)
+    return out
+
+
 def ask_claude(job, workdir, names):
     system = open(os.path.join(HERE, 'montage_projet.md')).read()
     listing = '\n'.join(f'- transcripts/{os.path.splitext(n)[0]}.txt  (rush « {n} »)' for n in names)
+    attached = attach_files(job, workdir)
+    extra = ''
+    if attached:
+        extra = ("Fichiers joints par Nathan à sa demande (lis-les tous avec Read avant d'écrire le plan) :\n"
+                 + '\n'.join(f'- fichiers/{n}' for n in attached) + '\n\n')
     prompt = (f"Demande de Nathan, depuis Final Cut (événement « {job.get('event')} », projet ouvert "
-              f"« {job.get('project') or '-'} ») :\n\n{job['prompt'].strip()}\n\n"
+              f"« {job.get('project') or '-'} ») :\n\n{job['prompt'].strip()}\n\n{extra}"
               f"Rushs de l'événement ({len(names)}), un fichier de transcription par rush dans ce dossier :\n{listing}\n\n"
               "Lis rushs.json puis les transcriptions, et écris plan.json comme décrit dans tes instructions.")
     # Comme le reste de SilenceCut : Opus en effort moyen, abonnement Claude (jamais une clé API), sans réglages ni MCP.
