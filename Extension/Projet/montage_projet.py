@@ -17,7 +17,7 @@ Python système, bibliothèque standard seulement.
 
 L'avancement va dans status.json (servi au panneau par le relais, GET /projet), le détail dans <dossier du job>/log.txt.
 """
-import json, os, re, sys, shutil, subprocess, hashlib, time, signal, unicodedata, threading
+import json, math, os, re, sys, shutil, subprocess, hashlib, time, signal, unicodedata, threading
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from urllib.parse import quote
@@ -28,7 +28,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 VIDEO_EXT = ('.mov', '.mp4', '.m4v', '.mts', '.mxf')
 FILLERS = {'euh', 'heu', 'euhh', 'heuu', 'hum', 'hmm', 'hm', 'mmh', 'bah', 'beuh', 'ehm', 'em'}
 GAP = 0.30          # blanc plus long entre deux mots : coupé
-PAD_IN, PAD_OUT = 0.06, 0.14
+PAD_IN, PAD_OUT = 0.16, 0.14   # Scribe date le début d'un mot un peu tard (attaque des consonnes)
 os.environ['PATH'] = ':'.join([os.path.join(HOME, '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin',
                                os.environ.get('PATH', '/usr/bin:/bin')])
 
@@ -275,19 +275,38 @@ def write_transcript(name, info, words, path):
 
 
 # ---------------------------------------------------------------- nettoyage des hésitations
-def clean_pieces(start, end, words, dur):
-    """Un passage choisi par Claude -> morceaux sans euh, bégaiements, reprises ni blancs."""
-    inside = [w for w in words if w['b'] > start + 0.02 and w['a'] < end - 0.02]
-    if not inside:
-        return [(start, end)]
+def pad_word(words, i):
+    """Marge autour du mot i, sans mordre sur le mot d'avant ni celui d'après (même s'ils sont coupés)."""
+    w = words[i]
+    lo = w['a'] - PAD_IN
+    if i > 0:
+        lo = max(lo, min(w['a'], words[i - 1]['b'] + 0.02))
+    hi = w['b'] + PAD_OUT
+    if i + 1 < len(words):
+        hi = min(hi, max(w['b'], words[i + 1]['a'] - 0.02))
+    return lo, hi
+
+
+def clean_pieces(start, end, words, dur, clean=True):
+    """Un passage choisi par Claude -> morceaux sans euh, bégaiements, reprises ni blancs.
+    La marge déborde du start/end de Claude : il donne le début exact du premier mot, sans marge le mot serait mangé."""
+    idx = [i for i, w in enumerate(words) if w['b'] > start + 0.02 and w['a'] < end - 0.02]
+    if not idx:
+        return [(max(0, start), min(dur, end))]
+    if not clean:
+        a = min(start, pad_word(words, idx[0])[0])
+        b = max(end, pad_word(words, idx[-1])[1])
+        return [(max(0, a), min(dur, b))]
+    inside = [words[i] for i in idx]
     kept = drop_restarts(drop_stutters(inside))
-    kept = [w for w in kept if norm(w['w']) not in FILLERS]
+    kept = {id(w) for w in kept if norm(w['w']) not in FILLERS}
     if not kept:
         return []
     pieces = []
-    for w in kept:
-        a = max(start, w['a'] - PAD_IN)
-        b = min(end, w['b'] + PAD_OUT)
+    for i in idx:
+        if id(words[i]) not in kept:
+            continue
+        a, b = pad_word(words, i)
         if pieces and a - pieces[-1][1] < GAP - PAD_IN - PAD_OUT:
             pieces[-1][1] = max(pieces[-1][1], b)
         elif pieces and a <= pieces[-1][1]:
@@ -366,8 +385,8 @@ def build_fcpxml(plan, media, library_path, event_name, size=None, rate=None):
             i = media[c['media']]['info']
             tc0 = tc_frames(i['timecode'], i['rate'])
             for k, (a, b) in enumerate(c['pieces']):
-                fa = round(a * i['rate'])                         # début sur la grille du rush
-                nd = max(1, round((b - a) * seq_rate))            # durée sur la grille du projet
+                fa = math.floor(a * i['rate'] + 1e-6)             # début arrondi vers l'avant : on ne rogne pas le mot
+                nd = max(1, math.ceil((b - fa / i['rate']) * seq_rate - 1e-6))   # durée sur la grille du projet
                 start = t_str(tc0 + fa, i['rate'])
                 head = (f'        <asset-clip ref="{assets[c["media"]]}" name="{esc(os.path.splitext(c["media"])[0])}" '
                         f'offset="{t_str(offset, seq_rate)}" start="{start}" duration="{t_str(nd, seq_rate)}" tcFormat="NDF"')
@@ -380,10 +399,11 @@ def build_fcpxml(plan, media, library_path, event_name, size=None, rate=None):
                         vtc = tc_frames(vi['timecode'], vi['rate'])
                         inner, vo = [], 0
                         for va, vb in v['pieces']:
-                            vd = max(1, round((vb - va) * seq_rate))
+                            vfa = math.floor(va * vi['rate'] + 1e-6)
+                            vd = max(1, math.ceil((vb - vfa / vi['rate']) * seq_rate - 1e-6))
                             inner.append(f'            <asset-clip ref="{assets[v["media"]]}" '
                                          f'name="{esc(os.path.splitext(v["media"])[0])}" offset="{t_str(vo, seq_rate)}" '
-                                         f'start="{t_str(vtc + round(va * vi["rate"]), vi["rate"])}" '
+                                         f'start="{t_str(vtc + vfa, vi["rate"])}" '
                                          f'duration="{t_str(vd, seq_rate)}" tcFormat="NDF">'
                                          f'<adjust-conform type="fill"/></asset-clip>')
                             vo += vd
@@ -459,8 +479,7 @@ def apply_cleaning(plan, media, words):
         for c in pr['clips']:
             for x in [c] + c.get('variants', []):
                 dur = media[x['media']]['info']['duration']
-                x['pieces'] = (clean_pieces(x['start'], x['end'], words.get(x['media'], []), dur) if x['clean']
-                               else [(x['start'], x['end'])])
+                x['pieces'] = clean_pieces(x['start'], x['end'], words.get(x['media'], []), dur, x['clean'])
             c['variants'] = [v for v in c.get('variants', []) if v['pieces']]
         pr['clips'] = [c for c in pr['clips'] if c['pieces']]
         pr['duration'] = round(sum(b - a for c in pr['clips'] for a, b in c['pieces']), 2)
