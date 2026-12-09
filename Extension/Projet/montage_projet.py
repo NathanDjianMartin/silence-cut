@@ -192,6 +192,86 @@ def is_lumix(path):
     return bool(re.fullmatch(r'P\d{7}\.MP4', os.path.basename(path), re.I))
 
 
+def is_dji(path):
+    """Plan de drone DJI : nom DJI_xxxx, ou « DJI » dans l'en-tête du fichier (encodeur, marque)."""
+    if os.path.basename(path).upper().startswith('DJI_'):
+        return True
+    try:
+        with open(path, 'rb') as fh:
+            head = fh.read(1 << 20)
+        return b'DJI' in head and not is_lumix(path)
+    except OSError:
+        return False
+
+
+def camera(path):
+    """'lumix' (V-Log), 'dji' (D-Log M) ou None."""
+    return 'lumix' if is_lumix(path) else 'dji' if is_dji(path) else None
+
+
+# ---------------------------------------------------------------- intérieur / extérieur (Apple Vision)
+EXT_TAGS = ('outdoor', 'sky', 'blue_sky', 'land', 'hill', 'mountain', 'grass', 'tree', 'plant', 'road', 'street', 'roof',
+            'lamppost', 'flag', 'snow', 'field', 'garden', 'beach', 'sea', 'shore', 'cityscape', 'skyscraper', 'house_single')
+INT_TAGS = ('interior_room', 'furniture', 'sofa', 'bed', 'bedroom', 'cabinet', 'appliance', 'kitchen_oven', 'kitchen', 'ceiling',
+            'table', 'seat', 'chair', 'curtain', 'shelf', 'desk', 'office', 'bathroom', 'living_room', 'restaurant', 'car_seat')
+SCENE_LOCK = threading.Lock()
+
+
+def scene_binary():
+    """Projet/scene.swift compilé une fois (et à chaque modification) dans ~/Library/Application Support/SilenceCut/bin."""
+    src = os.path.join(HERE, 'scene.swift')
+    h = hashlib.md5(open(src, 'rb').read()).hexdigest()[:10]
+    b = os.path.join(SHARED, 'bin', f'scene-{h}')
+    with SCENE_LOCK:
+        if not os.path.exists(b):
+            os.makedirs(os.path.dirname(b), exist_ok=True)
+            r = subprocess.run(['swiftc', '-O', src, '-o', b], capture_output=True, text=True, errors='replace')
+            if r.returncode:
+                raise RuntimeError('compilation de scene.swift impossible : ' + r.stderr[-400:])
+    return b
+
+
+def scene_side(path, duration):
+    """'interieur' ou 'exterieur' d'après Apple Vision sur 3 images du plan (en cas de doute : intérieur).
+    Même règle que le studio (montage-facecam). En cache par fichier dans scene-side.json."""
+    cache = os.path.join(SHARED, 'scene-side.json')
+    st = os.stat(path)
+    key = f'{path}|{st.st_size}|{int(st.st_mtime)}'
+    with SCENE_LOCK:
+        try:
+            C = json.load(open(cache))
+        except Exception:
+            C = {}
+    if key in C:
+        return C[key]
+    import tempfile
+    ext = inn = 0.0
+    with tempfile.TemporaryDirectory() as tmp:
+        imgs = []
+        for k in range(3):
+            j = os.path.join(tmp, f'{k}.jpg')
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-ss', f'{(duration or 1) * (k + 1) / 4:.2f}', '-i', path,
+                            '-frames:v', '1', '-vf', 'scale=480:-2', j], capture_output=True, stdin=subprocess.DEVNULL)
+            if os.path.exists(j):
+                imgs.append(j)
+        if imgs:
+            out = subprocess.run([scene_binary()] + imgs, capture_output=True, text=True, errors='replace').stdout
+            for d in json.loads(out or '[]'):
+                ext += max([d.get(t, 0) for t in EXT_TAGS] or [0])
+                inn += max([d.get(t, 0) for t in INT_TAGS] or [0])
+    side = 'exterieur' if ext > inn else 'interieur'
+    with SCENE_LOCK:
+        try:
+            C = json.load(open(cache))
+        except Exception:
+            C = {}
+        C[key] = side
+        tmpf = cache + f'.{os.getpid()}.tmp'
+        json.dump(C, open(tmpf, 'w'), ensure_ascii=False, indent=1)
+        os.replace(tmpf, cache)
+    return side
+
+
 STD_RATES = [Fraction(24000, 1001), Fraction(24), Fraction(25), Fraction(30000, 1001), Fraction(30),
              Fraction(50), Fraction(60000, 1001), Fraction(60), Fraction(100), Fraction(120000, 1001), Fraction(120)]
 
@@ -374,11 +454,23 @@ def asset_dims(info):
     return info.get('rawW', info['width']), info.get('rawH', info['height'])
 
 
-def lumix_effects(n_res):
-    """Favoris « DLog + exterior » et « Voice compressor » (Projet/effets_lumix.xml, copiés d'un export Final Cut)."""
+# Valeur du paramètre « LUT » de l'effet LUT personnalisée de Final Cut (chemin du .cube encodé par Final Cut), relevée
+# dans les favoris « VLog + interior », « VLog + exterior » et « DLog + exterior »
+# (~/Library/Application Support/ProApps/Effects Presets). 1re LUT : conversion du log ; 2e : style intérieur / extérieur.
+LUT_DATA = {
+    'vlog': '*********A2eMb-gOLBoA11I*E61-*I4-kdM75NZQbBdPqtN743mMqVdRaJmJ0FoPr-M74xWOaJXR5AG**44c3wE1otHGqJtNKF-QaBcOLNZQh260J6YA6*-cUgAJGFiRKlgLl*rMaAnCK6mAXEmA42qMnVaMaInAK7XAKNYAX6lB4NaAXIuI43iMLBjPaZX63NAPqQUR4wUJXQkCEUF4WEdAXR7H2xFJ3c********-*E*********B********************Z***',
+    'dlog': '*********9MeMb-gOLBoA11I*E61-*I4-kdM75NZQbBdPqtN743mMqVdRaJmJ0FoPr-M74xWOaJXR5AG**44c3wE1otHGqJtNKF-QaBcOLNZQh260J6YA6*-cUgAJGFiRKlgLl*gMHYtB1YnBHMpBa7XMK2qA16mCKJWMnJZCHAkBHRWMX6uHHFE62EhH4xb62o62FcY8H6rGIlDIJFO*********E2*********1E*******************6Y*',
+    'exterieur': '*********AIeMb-gOLBoA11I*E61-*I4-kdM75NZQbBdPqtN743mMqVdRaJmJ0FoPr-M74xWOaJXR5AG**44c3wE1otHGqJtNKF-QaBcOLNZQh260J6YA6*-cUgAJGFiRKlgLl*vAn2kBX6oN13XBnQlB42pA1UnMK7WNX7aMHMqAnJYB4AuG2AU9G-1O4Ja7rAUIq3pMqIUFLVoNL7dPr662FcY8H6rGIlDIJFO*********E2*********1E*******************7U*',
+    'interieur': '*********AIeMb-gOLBoA11I*E61-*I4-kdM75NZQbBdPqtN743mMqVdRaJmJ0FoPr-M74xWOaJXR5AG**44c3wE1otHGqJtNKF-QaBcOLNZQh260J6YA6*-cUgAJGFiRKlgLl*vAHQnAq6sMaEqA1FZMX-XN12oAKEqMX7XAKJZBq6rNH6uG2AU9G-1O4Ja7rAUIq3pMqIUGKtoNL7dPr662FcY8H6rGIlDIJFO*********E2*********1E*******************7U*',
+}
+
+
+def log_effects(n_res):
+    """Effets des plans en log (Projet/effets_lumix.xml, copiés d'un export Final Cut) : 2 LUT personnalisées (conversion
+    du log, puis style intérieur / extérieur à 80 %) et, pour la voix des Lumix, « Voice compressor » (+5 dB + Compressor)."""
     path = os.path.join(HERE, 'effets_lumix.xml')
     if not os.path.exists(path):
-        log('effets_lumix.xml absent : plans Lumix sans LUT ni compresseur')
+        log('effets_lumix.xml absent : plans en log sans LUT ni compresseur')
         return None
     ids = {'LUT': f'fx{n_res}', 'COMP': f'fx{n_res + 1}'}
     txt = re.sub(r'<!--.*?-->', '', open(path).read(), flags=re.S)
@@ -387,7 +479,31 @@ def lumix_effects(n_res):
                         txt, re.S)
     return {'resources': [b for b in blocks if b.startswith('<effect ')],
             'intrinsic': [b for b in blocks if b.startswith('<adjust-volume')],
-            'filters': [b for b in blocks if b.startswith('<filter-')]}
+            'luts': [b for b in blocks if b.startswith('<filter-video')],
+            'audio': [b for b in blocks if b.startswith('<filter-audio')]}
+
+
+def set_lut(block, key):
+    """Bloc <filter-video> LUT personnalisée dont le .cube est remplacé par LUT_DATA[key]."""
+    import base64
+    def sub(m):
+        oz = base64.b64decode(m.group(1)).decode()
+        oz = re.sub(r'<dataValue>.*?</dataValue>', lambda _: f'<dataValue>{LUT_DATA[key]}</dataValue>', oz, flags=re.S)
+        return f'<param name="LUT" key="3" value="{base64.b64encode(oz.encode()).decode()}"'
+    return re.sub(r'<param name="LUT" key="3" value="([^"]+)"', sub, block)
+
+
+def log_filters(info, effects):
+    """(intrinsèques, filtres) d'un plan : Lumix = LUT V-Log + style intérieur ou extérieur + compresseur de voix ;
+    drone DJI = LUT D-Log + style extérieur ; autre caméra : rien."""
+    cam = info.get('cam')
+    if not effects or cam not in ('lumix', 'dji'):
+        return [], []
+    conv, side = ('vlog', info.get('side') or 'interieur') if cam == 'lumix' else ('dlog', 'exterieur')
+    luts = [set_lut(effects['luts'][0], conv), set_lut(effects['luts'][1], side)]
+    if cam == 'lumix':
+        return effects['intrinsic'], luts + effects['audio']
+    return [], luts
 
 
 def conform_xml(info, seq):
@@ -406,15 +522,12 @@ def conform_xml(info, seq):
 
 def clip_xml(ref, media_name, info, part, offset, start, duration, effects, ind, lanes=(), seq=None):
     """Un asset-clip : rôle Hook / Body / CTA (vidéo et audio : la couleur du clip suit le rôle audio), cadre rempli,
-    effets Lumix, variantes empilées (lanes)."""
+    LUT des plans en log (Lumix, drone DJI), variantes empilées (lanes)."""
     role = f' videoRole="{esc(part)}" audioRole="{esc(part)}"' if part else ''
-    body = [ind + '  ' + x for x in conform_xml(info, seq)]
-    lumix = info.get('lumix') and effects
-    if lumix:
-        body += [ind + '  ' + x for x in effects['intrinsic']]
+    intrinsic, filters = log_filters(info, effects)
+    body = [ind + '  ' + x for x in conform_xml(info, seq) + intrinsic]
     body += list(lanes)
-    if lumix:
-        body += [ind + '  ' + x for x in effects['filters']]
+    body += [ind + '  ' + x for x in filters]
     return (f'{ind}<asset-clip ref="{ref}" name="{esc(os.path.splitext(media_name)[0])}" offset="{offset}" '
             f'start="{start}" duration="{duration}"{role} tcFormat="NDF">\n' + '\n'.join(body) + f'\n{ind}</asset-clip>')
 
@@ -438,9 +551,22 @@ def build_fcpxml(plan, media, library_path, event_name, size=None, rate=None):
     for n, name in enumerate(sorted(used)):
         assets[name] = f'a{n + 1}'
 
-    lumix_used = any(media[x['media']]['info'].get('lumix') for pr in plan['projects'] for c in pr['clips']
-                     for x in [c] + c.get('variants', []))
-    effects = lumix_effects(1) if lumix_used else None
+    for name in used:                                     # caméra (Lumix en V-Log, drone DJI en D-Log M)
+        media[name]['info']['cam'] = camera(media[name]['path'])
+    lumix = [n for n in used if media[n]['info']['cam'] == 'lumix']
+    if lumix:                                             # Lumix : LUT de style intérieur ou extérieur selon la scène
+        def side(n):
+            try:
+                return scene_side(media[n]['path'], media[n]['info'].get('duration'))
+            except Exception as e:
+                log(f'{n} : intérieur ou extérieur non déterminé ({e}), LUT intérieur')
+                return 'interieur'
+        with ThreadPoolExecutor(4) as ex:
+            for n, sd in zip(lumix, ex.map(side, lumix)):
+                media[n]['info']['side'] = sd
+        log('Lumix : ' + ', '.join(f"{n} {media[n]['info']['side']}" for n in sorted(lumix)))
+    log_used = any(media[n]['info']['cam'] for n in used)
+    effects = log_effects(1) if log_used else None
     if effects:
         res.extend('    ' + e for e in effects['resources'])
 

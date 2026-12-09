@@ -1,6 +1,7 @@
-<!-- Favoris Final Cut posés sur les rushs Lumix : « DLog + exterior » (2 LUT personnalisées, la 2e à 80 %)
-     et « Voice compressor » (_Favorite : volume +5 dB + Compressor). Copiés d'un export XML de Final Cut (déc. 2026).
-     Pour changer : appliquer les favoris à un clip dans Final Cut, Fichier > Exporter le fichier XML, recopier ici. -->
+<!-- Effets des plans en log, copiés d'un export XML de Final Cut (déc. 2026) :
+     2 LUT personnalisées (conversion du log, puis style à 80 %) et « Voice compressor » (_Favorite : +5 dB + Compressor).
+     Le .cube de chaque LUT est remplacé par montage_projet.py (LUT_DATA) selon la caméra :
+     Lumix = VLog + interior / exterior (d'après la scène), drone DJI = DLog + exterior. Le compresseur ne va qu'aux Lumix. -->
 <effect id="{LUT}" name="LUT personnalisée" uid="FxPlug:14B39AEF-607D-42DF-98DD-DB3DD345E925"/>
 <effect id="{COMP}" name="Compressor" uid="AudioUnit: 0x617566780000009a454d4147"/>
 <adjust-volume amount="5dB"/>
