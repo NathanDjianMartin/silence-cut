@@ -15,7 +15,8 @@ Python système, bibliothèque standard seulement.
 4. Nettoyage automatique des hésitations dans chaque plan (euh, bégaiements, reprises, blancs), sauf "clean": false.
 5. FCPXML 1.11 : un projet par montage, dans la même bibliothèque et le même événement, ouvert dans Final Cut.
 
-L'avancement va dans status.json (servi au panneau par le relais, GET /projet), le détail dans <dossier du job>/log.txt.
+L'avancement va dans status.json (stage, detail, et progress de 0 à 1 pendant la transcription et pendant
+que Claude monte ), servi au panneau par le relais (GET /projet). Le détail dans <dossier du job>/log.txt.
 """
 import json, math, os, re, sys, shutil, subprocess, hashlib, time, signal, unicodedata, threading
 from concurrent.futures import ThreadPoolExecutor
@@ -706,7 +707,7 @@ def attach_files(job, workdir):
     return out
 
 
-def ask_claude(job, workdir, names):
+def ask_claude(job, workdir, names, on_progress=None):
     system = open(os.path.join(HERE, 'montage_projet.md')).read()
     listing = '\n'.join(f'- transcripts/{os.path.splitext(n)[0]}.txt  (rush « {n} »)' for n in names)
     attached = attach_files(job, workdir)
@@ -723,24 +724,66 @@ def ask_claude(job, workdir, names):
     cmd = ['claude', '-p', prompt, '--model', 'opus', '--effort', 'medium', '--append-system-prompt', system,
            '--tools', 'Read,Write,Edit,Glob,Grep', '--allowedTools', 'Read', 'Write', 'Edit', 'Glob', 'Grep',
            '--permission-mode', 'acceptEdits', '--strict-mcp-config', '--setting-sources', '',
-           '--disable-slash-commands', '--no-session-persistence', '--output-format', 'json']
+           '--disable-slash-commands', '--no-session-persistence', '--output-format', 'stream-json', '--verbose']
     log('claude -p … (cwd', workdir + ')')
     global CHILD
     env = {k: v for k, v in os.environ.items() if k != 'ANTHROPIC_API_KEY'}
     p = CHILD = subprocess.Popen(cmd, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                  start_new_session=True, env=env)
-    try:
-        out, err = p.communicate(timeout=45 * 60)
-    except subprocess.TimeoutExpired:
+    # Avancement réel lu dans le flux de Claude : les transcriptions qu'il a ouvertes (jusqu'à 85 %),
+    # puis l'écriture de plan.json (90 %). Les fichiers joints comptent avec les transcriptions.
+    stems = {os.path.splitext(n)[0] for n in names}
+    to_read = len(stems) + len(attached)
+    seen, wrote = set(), [False]
+    errbuf = []
+    reader = threading.Thread(target=lambda: errbuf.append(p.stderr.read()), daemon=True)
+    reader.start()
+    timed_out = []
+
+    def kill():
+        timed_out.append(True)
         os.killpg(p.pid, signal.SIGTERM)
+    killer = threading.Timer(45 * 60, kill)
+    killer.start()
+    res, lines = {}, []
+    try:
+        for line in p.stdout:
+            lines.append(line)
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if ev.get('type') == 'result':
+                res = ev
+            if ev.get('type') != 'assistant':
+                continue
+            for c in (ev.get('message') or {}).get('content') or []:
+                if c.get('type') != 'tool_use':
+                    continue
+                f = str((c.get('input') or {}).get('file_path') or '')
+                if c.get('name') == 'Read':
+                    folder = os.path.basename(os.path.dirname(f))
+                    if folder in ('transcripts', 'fichiers'):
+                        seen.add(folder + '/' + os.path.basename(f))
+                elif c.get('name') in ('Write', 'Edit') and os.path.basename(f) == 'plan.json':
+                    wrote[0] = True
+            if on_progress:
+                k = min(len(seen), to_read)
+                if wrote[0]:
+                    on_progress(0.9, 'Écriture du plan')
+                else:
+                    on_progress(0.05 + 0.8 * k / max(to_read, 1), f'Lecture des transcriptions : {k} / {to_read}')
+        p.wait()
+    finally:
+        killer.cancel()
+        reader.join(5)
+    err = ''.join(errbuf)
+    out = ''.join(lines)
+    if timed_out:
         raise RuntimeError('Claude a mis plus de 45 min')
-    open(os.path.join(workdir, 'claude-output.json'), 'w').write(out)
+    open(os.path.join(workdir, 'claude-output.json'), 'w').write(json.dumps(res, ensure_ascii=False) if res else out)
     if err.strip():
         log('stderr claude :', err[-1500:])
-    try:
-        res = json.loads(out)
-    except json.JSONDecodeError:
-        res = {}
     if p.returncode or res.get('is_error'):
         raise RuntimeError('Claude a échoué : ' + str(res.get('result') or err or out)[-400:])
     return res
@@ -762,7 +805,7 @@ def cmd_run(job_path):
         event_dir = job.get('eventPath') or os.path.join(lib, job.get('event', ''))
         if not os.path.isdir(event_dir):
             raise RuntimeError(f"Dossier de l'événement introuvable : {event_dir}")
-        status(stage='Recherche des rushs', detail=job.get('event', ''))
+        status(stage='Recherche des rushs', detail=job.get('event', ''), progress=None)
         paths = list_media(event_dir)
         if not paths:
             raise RuntimeError(f"Aucun rush vidéo dans l'événement « {job.get('event')} ».")
@@ -779,9 +822,10 @@ def cmd_run(job_path):
 
         cache = os.path.join(SHARED, 'projets', 'cache')
         os.makedirs(cache, exist_ok=True)
-        words, done = {}, [0]
+        words, done = {}, [0, 0.0]
         speaking = [n for n in media if media[n]['info']['audio']]
-        status(stage='Transcription', detail=f'0 / {len(speaking)} rushs')
+        total = sum(max(media[n]['info']['duration'], 1) for n in speaking) or 1   # barre au prorata des durées
+        status(stage='Transcription', detail=f'0 / {len(speaking)} rushs', progress=0.0)
 
         def one(n):
             try:
@@ -790,7 +834,8 @@ def cmd_run(job_path):
                 log('transcription impossible', n, e); w = []
             with STATUS_LOCK:
                 done[0] += 1
-            status(stage='Transcription', detail=f'{done[0]} / {len(speaking)} rushs')
+                done[1] += max(media[n]['info']['duration'], 1)
+            status(stage='Transcription', detail=f'{done[0]} / {len(speaking)} rushs', progress=min(done[1] / total, 1))
             return n, w
 
         with ThreadPoolExecutor(4) as ex:
@@ -805,11 +850,12 @@ def cmd_run(job_path):
                     'format': f"{m['info']['width']}x{m['info']['height']}", 'mots': len(words.get(n, []))}
                    for n, m in media.items()], open(os.path.join(workdir, 'rushs.json'), 'w'), ensure_ascii=False, indent=1)
 
-        status(stage='Claude prépare le montage', detail=f'{len(media)} rushs transcrits')
+        status(stage='Claude prépare le montage', detail=f'{len(media)} rushs transcrits', progress=0.0)
         plan_path = os.path.join(workdir, 'plan.json')
         if os.path.exists(plan_path):
             os.remove(plan_path)
-        res = ask_claude(job, workdir, list(media))
+        res = ask_claude(job, workdir, list(media),
+                         on_progress=lambda f, d: status(stage='Claude prépare le montage', detail=d, progress=f))
         if not os.path.exists(plan_path):
             raise RuntimeError("Claude n'a pas écrit de plan : " + str(res.get('result', ''))[-300:])
         plan = json.load(open(plan_path))
@@ -817,7 +863,7 @@ def cmd_run(job_path):
         for p in problems:
             log('plan :', p)
 
-        status(stage='Coupes et nettoyage', detail=f"{len(plan['projects'])} montages")
+        status(stage='Coupes et nettoyage', detail=f"{len(plan['projects'])} montages", progress=None)
         apply_cleaning(plan, media, words)
         json.dump(plan, open(os.path.join(workdir, 'plan-final.json'), 'w'), ensure_ascii=False, indent=1)
         xml = build_fcpxml(plan, media, lib, job.get('event') or os.path.basename(event_dir),

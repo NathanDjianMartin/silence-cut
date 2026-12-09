@@ -92,6 +92,8 @@ struct ProjetStatus: Decodable, Equatable {
     var id: String?
     var stage: String?
     var detail: String?
+    /// 0 à 1 pendant la transcription et pendant que Claude monte, absent aux autres étapes.
+    var progress: Double?
     var done: Bool?
     var ok: Bool?
     var running: Bool?
@@ -269,6 +271,17 @@ struct ProjetView: View {
             if s.done == true {
                 Label(s.detail ?? "", systemImage: s.ok == true ? "checkmark.circle.fill" : "xmark.octagon.fill")
                     .foregroundStyle(s.ok == true ? Color.green : Color.red)
+            } else if s.running == true, let f = s.progress {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(s.stage ?? "…")
+                        Spacer()
+                        Text("\(Int((min(max(f, 0), 1) * 100).rounded())) %").monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: min(max(f, 0), 1))
+                        .animation(.easeOut(duration: 0.4), value: f)
+                    if let d = s.detail, !d.isEmpty { Text(d).font(.caption).foregroundStyle(.secondary) }
+                }
             } else if s.running == true {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
