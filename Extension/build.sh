@@ -28,7 +28,12 @@ cp Extension.plist "$APPEX/Contents/Info.plist"
 mkdir -p "$APPEX/Contents/Resources" && cp Assets/ExtensionIcon.icns "$APPEX/Contents/Resources/"
 
 IDENTITY="${IDENTITY:--}"
-codesign --force --sign "$IDENTITY" --entitlements Extension.entitlements "$APPEX"
-codesign --force --sign "$IDENTITY" "$OUT/Contents/Helpers/silencecut-bridge"
-codesign --force --sign "$IDENTITY" "$OUT"
+# Signature ad hoc : par défaut macOS reconnaît l'app à son empreinte (cdhash), qui change à chaque build, et redemande
+# l'accès au disque externe (« volume amovible ») à chaque fois. On fixe l'exigence sur l'identifiant du bundle, stable
+# d'un build à l'autre, pour que l'autorisation donnée une fois reste.
+req() { echo "=designated => identifier \"$1\""; }
+codesign --force --sign "$IDENTITY" -r "$(req com.nathan.silencecut.extension)" --entitlements Extension.entitlements "$APPEX"
+codesign --force --sign "$IDENTITY" -r "$(req com.nathan.silencecut.bridge)" --identifier com.nathan.silencecut.bridge \
+  "$OUT/Contents/Helpers/silencecut-bridge"
+codesign --force --sign "$IDENTITY" -r "$(req com.nathan.silencecut)" "$OUT"
 echo "OK -> $OUT"
