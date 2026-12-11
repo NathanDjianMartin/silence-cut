@@ -17,10 +17,12 @@ swiftc -O -target arm64-apple-macos26.0 -o "$OUT/Contents/Helpers/silencecut-bri
 cp Projet/montage_projet.py Projet/montage_projet.md Projet/effets_lumix.xml "$OUT/Contents/Resources/"
 
 APPEX="$OUT/Contents/PlugIns/SilenceCutExt.appex"
+# ProExtensionHost vient de Final Cut : Creator Studio d'abord, puis Final Cut classique s'il est installé.
 swiftc -O -target arm64-apple-macos26.0 -application-extension -parse-as-library \
   -module-name SilenceCutExt \
   -F "$SDK/Library/Frameworks" -L "$SDK/usr/lib" -lProExtension \
   -Xlinker -e -Xlinker _ProExtensionMain \
+  -Xlinker -rpath -Xlinker "/Applications/Final Cut Pro Creator Studio.app/Contents/Frameworks" \
   -Xlinker -rpath -Xlinker "/Applications/Final Cut Pro.app/Contents/Frameworks" \
   -framework ProExtensionHost -framework Speech -import-objc-header Bridging-Header.h -Xcc -I"$SDK/usr/include" \
   -o "$APPEX/Contents/MacOS/SilenceCutExt" Sources/*.swift
